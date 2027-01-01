@@ -18,6 +18,11 @@ pub service signin.Directory {
     /// Whether account `id` may still be signed in. Asked on every session lookup and before
     /// each sign-in, so that shutting someone out works at once.
     fn allows(id: str) -> bool fails { signin.Unavailable }
+    /// Account `id` has just signed in, with a link, a code or the dev route: called once for
+    /// each sign-in, after its session is kept and before its cookie is sent, for the app's
+    /// `last_login_at` or audit log. When it fails, the sign-in does too: the browser gets the
+    /// "try again" page and no session, and needs a new mail.
+    fn signed_in(id: str) fails { signin.Unavailable }
 }
 
 /// Accounts in a list, for tests and for an app whose people are a setting (an allow-list).
@@ -32,6 +37,9 @@ pub layer signin.Directory.List(move accounts: Vec<(str, str)>): signin.Director
         for (a, _) in accounts { if a == id { return true } }
         false
     }
+
+    /// Nothing: a list keeps no record.
+    fn signed_in(_id: str) fails { signin.Unavailable } {}
 }
 
 /// `address` as the library compares it: trimmed and in lower case, when it's an address at all.

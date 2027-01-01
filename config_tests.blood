@@ -24,6 +24,8 @@ test "config: the defaults" {
     assert c.limits.tries == 5
     assert c.lifetimes.login_ms == 900_000 && c.lifetimes.session_ms == 30 * 86_400_000 && c.lifetimes.renew_after_ms == 86_400_000
     assert s.secure() && c.dev_key.expose().is_empty()
+    let plain = signin.Site.from(signin.Config { public_url: "https://app.example", key: std.Redacted.new(KEY.clone()), app_name: "App" })?
+    assert plain.config().first_route == signin.FIRST_ROUTE
     assert !signin.Site.from(signin.Config { public_url: "http://localhost:8080", ..signin.a_config() })?.secure()
 }
 
@@ -43,6 +45,9 @@ test "config: what it refuses" {
     assert signin.refused(signin.Config { limits: signin.Limits { tries: 0 }, ..c.clone() }) == "limits"
     assert signin.refused(signin.Config { lifetimes: signin.Lifetimes { renew_after_ms: 2_592_000_000 }, ..c.clone() }) == "lifetimes"
     assert signin.refused(signin.Config { dev_key: std.Redacted.new("short"), ..c.clone() }) == "dev_key"
+    // The last id must stay below `http.NO_ROUTE`.
+    assert signin.refused(signin.Config { first_route: std.u32.MAX - signin.ROUTE_COUNT, ..c.clone() }) == ""
+    assert signin.refused(signin.Config { first_route: std.u32.MAX - signin.ROUTE_COUNT + 1, ..c.clone() }) == "first_route"
 }
 
 test "config: the keys from the environment" {

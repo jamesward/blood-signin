@@ -40,13 +40,14 @@ signin.Site.from(signin.Config {
 }.with_env_keys())?
 ```
 
-`with_env_keys` reads the key from `SIGNIN_KEY`. `signin.Site.from` fails with `signin.BadConfig`,
-which names the setting, when something can't work: no key, a `public_url` with a path, and so
-on.
+`with_env_keys` reads the key from `SIGNIN_KEY`; the other settings have
+[defaults](#settings). `signin.Site.from` fails with `signin.BadConfig`, which names the setting,
+when something can't work: no key, a `public_url` with a path, and so on.
 
 In the app's `http.App`, `signin.routes` adds the library's routes to the router, with ids from
-`first_route` on (`signin.ROUTE_COUNT` of them). `signin.handle` answers a request to one of them,
-and `None` to any other. `signin.session` says whose a request is, and `Session.attach` puts a
+`first_route` on (`signin.ROUTE_COUNT` of them): by default `signin.FIRST_ROUTE`, 4,000,000,000,
+far above an app's own ids, which count up from 0. `signin.handle` answers a request to one of
+them, and `None` to any other. `signin.session` says whose a request is, and `Session.attach` puts a
 renewed cookie on the answer:
 
 ```blood
@@ -117,7 +118,7 @@ An `http.Exchange` answers with `.Reply(r)` where `signin.handle` gives `.Some(r
 | `key` | (required) | At least 32 bytes (`openssl rand -hex 32`). From `SIGNIN_KEY` with `with_env_keys`. |
 | `previous_key` | `""` | The key being replaced (`SIGNIN_PREVIOUS_KEY`): its links, codes and sessions still work, and a session moves to `key` the first time it's seen. |
 | `app_name` | (required) | For pages and mail. |
-| `first_route` | (required) | The first of the `signin.ROUTE_COUNT` route ids the library takes. |
+| `first_route` | `signin.FIRST_ROUTE` (4,000,000,000) | The first of the `signin.ROUTE_COUNT` (8) route ids the library takes. Set it if the app's ids reach that high. |
 | `prefix` | `"/signin"` | Where its pages are. |
 | `home` | `"/"` | Where a sign-in goes with no `next`. |
 | `code_scope` | `.ThisBrowser` | Where the code works. |
@@ -157,6 +158,8 @@ Under `prefix`:
 | `POST /signin/out` | Signs out. |
 | `GET /signin/dev?as=<address>&key=<dev_key>` | Signs in without mail, when `dev_key` is set; 404 otherwise. |
 
+They're pages for a browser, with forms: there's no JSON API.
+
 After signing in, the browser goes to `next` if it's a path on this site (one `/` first, no `//`,
 no backslash, no space or control character), else to `home`. Errors are shown on the page they
 redirect to.
@@ -164,8 +167,9 @@ redirect to.
 ## Who may sign in
 
 The app writes a `signin.Directory`: `find` answers the account of an address (trimmed, lower
-case and `smtp.is_address` already), and `allows` whether an account may still be signed in.
-Over the app's own table:
+case and `smtp.is_address` already), `allows` whether an account may still be signed in, and
+`signed_in` hears of each sign-in, once, for the app's `last_login_at` or audit log. Over the
+app's own table:
 
 ```blood
 pub layer readme.People: signin.Directory needs { sql.Db } {
@@ -178,12 +182,19 @@ pub layer readme.People: signin.Directory needs { sql.Db } {
         let n = sql"SELECT count(*) FROM people WHERE id = $id AND NOT disabled".scalar<i64>() catch { e => fail signin.Unavailable { why: "${e}" } }
         n == 1
     }
+
+    fn signed_in(id: str) fails { signin.Unavailable } {
+        let _ = sql"UPDATE people SET last_login_at = CURRENT_TIMESTAMP WHERE id = $id".exec() catch { e => fail signin.Unavailable { why: "${e}" } }
+    }
 }
 ```
 
-`signin.Account.name` greets them in the mail. `signin.Directory.List` takes a list of addresses
-and names, for tests or an allow-list from a setting. To shut someone out, the app marks them so
-that `allows` is `false`, and calls `signin.end_sessions(id)`, which also drops what was mailed.
+`signin.Account.name` greets them in the mail. `signed_in` is called after a link, a code or the
+dev route signs someone in, and before the browser gets its cookie: when it fails, the sign-in
+does too, and the browser is told to try again (with a new mail, as the link or code is used).
+`signin.Directory.List` takes a list of addresses and names, for tests or an allow-list from a
+setting, and its `signed_in` does nothing. To shut someone out, the app marks them so that
+`allows` is `false`, and calls `signin.end_sessions(id)`, which also drops what was mailed.
 
 ## Storage
 
@@ -261,7 +272,9 @@ What it doesn't:
 
 - **Whoever reads the mailbox is the account.** Mail isn't a second factor.
 - **A link's token is in its path,** where a router in front of the app (Heroku's) logs it. It
-  works once, for 15 minutes, and only through its page's `POST`. The app logs route patterns.
+  stays there on purpose: in the fragment it would need JavaScript, and in the query it's logged
+  all the same. It works once, for 15 minutes, and only through its page's `POST`, so a logged
+  token is one that's used or soon dead. The app logs route patterns.
 - **The client address is the app's to get right.** Behind a proxy that the app doesn't trust, a
   client can claim any address and dodge the per-client limit (the per-address limits still hold).
 - **`Directory.find` runs for every address**, and how long it takes is the app's: a lookup that's
