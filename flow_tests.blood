@@ -303,6 +303,27 @@ test "flow: over http, the plain names, not Secure" {
     }
 }
 
+test "flow: session_of finds the session in a Cookie header, as session does" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        assert b.sign_in("ann@example.com")
+        let header = b.cookie()
+        let .Some(se) = signin.session_of(site, header)? else { assert false; return }
+        assert se.account == "ann@example.com" && !se.renewed()
+        // Only the `__Host-` name over https, and nothing for no cookie or a made-up one.
+        let token = header[(header.find("__Host-session=") ?? 0) + "__Host-session=".len()..].clone()
+        let token = token[..(token.find(";") ?? token.len())].clone()
+        assert signin.session_of(site, "session=$token")? is .None
+        assert signin.session_of(site, "")? is .None
+        assert signin.session_of(site, "__Host-session=${"a".repeat(64)}")? is .None
+        example.minutes(24 * 60)
+        let .Some(later) = signin.session_of(site, header)? else { assert false; return }
+        assert later.renewed()
+    }
+}
+
 test "flow: sessions last 30 days, and renew after a day" {
     let site = signin.Site.from(example.config(.ThisBrowser))?
     provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
