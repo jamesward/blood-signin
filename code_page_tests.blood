@@ -1,0 +1,133 @@
+/// The code page's HTML and its Content-Security-Policy, and Resend code, through
+/// `example.Server`. `browser_tests.blood` runs the page in Chromium.
+namespace example
+
+/// What's between `open` and the next `close` in `page`, or `""`.
+priv fn example.between(page: str, open: str, close: str) -> str {
+    let .Ok(at) = try page.find(open) else { return "" }
+    let from = at + open.len()
+    let .Ok(end) = try page.find_from(close, from) else { return "" }
+    page[from..end].clone()
+}
+
+/// How many times `part` is in `text`.
+priv fn example.count_of(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+test "code page: one labelled field, a button without script, Resend code, and its script and style" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        let b = example.browser("203.0.113.1")?
+        let _ = b.ask("ann@example.com")
+        let r = b.get("/signin/code")
+        let page = example.body_of(r)
+        assert r.status == 200 && whatwg.id_problems(page).is_empty()
+        // One field for the code, and its label: the boxes are the script's, and hidden from screen readers.
+        assert example.count_of(page, "<input") == 1 && example.count_of(page, "<label") == 1
+        assert page.contains("<label for=\"signin-code\">Code</label>")
+        assert page.contains("<input id=\"signin-code\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" maxlength=\"12\" required>")
+        assert !page.contains("signin-boxes\"") && !page.contains("<span")
+        // Without script, the field and its button are the form.
+        assert page.contains("<form method=\"post\" action=\"/signin/code\" class=\"signin-enter\">")
+        assert page.contains("<button type=\"submit\" class=\"signin-submit\">Sign in</button>")
+        // Resend code is a form that posts, not a link that a GET would follow.
+        assert page.contains("<form method=\"post\" action=\"/signin/resend\" class=\"signin-resend\">\n<button type=\"submit\">Resend code</button>\n</form>")
+        // The script and the style, once each, as `CODE_SCRIPT` and `CODE_STYLE` are, after and before the form.
+        assert example.between(page, "<script>", "</script>") == signin.CODE_SCRIPT && example.count_of(page, "<script") == 1
+        assert example.between(page, "<style>", "</style>") == signin.CODE_STYLE && example.count_of(page, "<style") == 1
+        assert (page.find("<style>") ?? 0) < (page.find("signin-enter") ?? 0) && (page.find("signin-enter") ?? 0) < (page.find("<script>") ?? 0)
+        // Only the code page has them.
+        let ask = example.body_of(b.get("/signin"))
+        assert !ask.contains("<script") && !ask.contains("<style")
+    }
+}
+
+test "code page: its Content-Security-Policy allows exactly its script and style, by their hashes" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        let b = example.browser("203.0.113.1")?
+        let _ = b.ask("ann@example.com")
+        let r = b.get("/signin/code")
+        let page = example.body_of(r)
+        let policy = r.header("Content-Security-Policy") ?? ""
+        // The hashes of the texts the page has, in the header.
+        let script = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(example.between(page, "<script>", "</script>"))), .Standard)
+        let style = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(example.between(page, "<style>", "</style>"))), .Standard)
+        assert signin.script_hash() == "'sha256-$script'" && signin.style_hash() == "'sha256-$style'"
+        assert policy.contains("script-src 'sha256-$script';") && policy.contains("style-src 'self' 'sha256-$style';")
+        assert policy.starts_with("default-src 'none';") && policy.contains("form-action 'self'") && policy.contains("frame-ancestors 'none'")
+        assert !policy.contains("unsafe") && !policy.contains("wasm")
+        assert policy == signin.page_policy()
+        // Every page of the library has it, and every other header it had.
+        let ask = b.get("/signin")
+        assert ask.header("Content-Security-Policy") == .Some(signin.page_policy()) && ask.header("Cache-Control") == .Some("no-store")
+    }
+}
+
+test "resend: a new code in place of the old, under the limits of asking" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        std.sys.Clock.Test.advance(std.time.millis(1_800_000_000_000))
+        let b = example.browser("203.0.113.1")?
+        let _ = b.get("/signin?next=%2Fnotes")
+        let _ = b.post("/signin", "address=ann%40example.com&next=%2Fnotes")
+        let .Some(first) = example.mail() else { assert false; return }
+        let resent = b.post("/signin/resend", "")
+        assert resent.status == 303 && example.location(resent) == "/signin/code?n=resent"
+        assert example.set_cookie(resent, "__Host-session-signin") is .Some(c) && c.ends_with("; Path=/; Max-Age=900; SameSite=Lax; Secure; HttpOnly")
+        let page = example.body_of(b.get("/signin/code?n=resent"))
+        assert page.contains("<p role=\"status\">A new code is on its way. Only the newest one works.</p>") && page.contains("If ann@example.com may sign in here")
+        let .Some(second) = example.mail() else { assert false; return }
+        assert second.to == "ann@example.com" && example.code_in(second) != example.code_in(first) && example.mail() is .None
+        // The old code stops working; the new one signs in, and goes to `next` as the first asked.
+        assert example.location(b.post("/signin/code", "code=${example.code_in(first)}")) == "/signin/code?e=wrong"
+        assert example.location(b.post("/signin/code", "code=${example.code_in(second)}")) == "/notes"
+
+        // It counts as asking does: 3 mails to an address in 15 minutes, then none.
+        let c = example.browser("203.0.113.2")?
+        let _ = c.ask("bob@example.com")
+        assert example.location(c.post("/signin/resend", "")) == "/signin/code?n=resent"
+        assert example.location(c.post("/signin/resend", "")) == "/signin/code?n=resent"
+        let over = c.post("/signin/resend", "")
+        assert example.location(over) == "/signin/code?e=slow" && example.set_cookie(over, "__Host-session-signin") is .None
+        let said = example.body_of(c.get("/signin/code?e=slow"))
+        assert said.contains("too many requests for now")
+        let sent: u64 = 0
+        while example.mail() is .Some(_) { sent += 1 }
+        assert sent == 3
+        // And the client's limit: 10 in 15 minutes from one client, asked or resent.
+        let d = example.browser("198.51.100.9")?
+        for i in 0..10 { assert example.location(d.ask("d$i@example.com")) == "/signin/code" }
+        assert example.location(d.post("/signin/resend", "")) == "/signin/code?e=slow"
+        // Without the step's cookie, there's nothing to resend: back to the start.
+        let e = example.browser("203.0.113.3")?
+        assert example.location(e.post("/signin/resend", "")) == "/signin"
+    }
+}
+
+test "resend: the same answer for an address that's nobody's" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        std.sys.Clock.Test.advance(std.time.millis(1_800_000_000_000))
+        let known = example.browser("203.0.113.1")?
+        let stranger = example.browser("203.0.113.2")?
+        let _ = known.ask("ann@example.com")
+        let _ = stranger.ask("eve@example.com")
+        let a = known.post("/signin/resend", "")
+        let b = stranger.post("/signin/resend", "")
+        assert a.status == b.status && example.location(a) == example.location(b) && a.headers.len() == b.headers.len()
+        let attrs_a: Vec<str> = [c[c.find(";") ?? 0..].clone() for c in example.set_cookies(a)]
+        let attrs_b: Vec<str> = [c[c.find(";") ?? 0..].clone() for c in example.set_cookies(b)]
+        assert attrs_a == attrs_b && attrs_a.len() == 1
+        let page_a = example.body_of(known.get(example.location(a)))
+        let page_b = example.body_of(stranger.get(example.location(b)))
+        assert page_a.replace("ann@", "eve@") == page_b
+        // The limit shows the same for both.
+        let _ = known.post("/signin/resend", "")
+        let _ = stranger.post("/signin/resend", "")
+        assert example.location(known.post("/signin/resend", "")) == example.location(stranger.post("/signin/resend", ""))
+        // Mail went only to the address that's someone's: its ask and two resends.
+        let to: Vec<str> = []
+        while example.mail() is .Some(m) { to.push(m.to.clone()) }
+        assert to == ["ann@example.com", "ann@example.com", "ann@example.com"]
+    }
+}

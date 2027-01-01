@@ -118,3 +118,15 @@ test "readme: the wording and the look" {
         assert m.text.starts_with("Your code is ") && m.kind == "sign-in" && m.to == "ann@example.com"
     }
 }
+
+/// The README's policy, for an app that sets its own on the library's pages.
+priv fn readme.policy() -> str {
+    let policy = "default-src 'none'; script-src ${signin.script_hash()}; style-src 'self' ${signin.style_hash()}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    policy
+}
+
+test "readme: an app's own policy allows the code page's script and style" {
+    let script = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(signin.CODE_SCRIPT)), .Standard)
+    let style = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(signin.CODE_STYLE)), .Standard)
+    assert readme.policy().contains("script-src 'sha256-$script';") && readme.policy().contains("style-src 'self' 'sha256-$style';")
+}

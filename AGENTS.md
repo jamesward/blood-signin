@@ -16,6 +16,8 @@ blood pkg fetch && blood check && blood lint
 TESTCONTAINERS_REQUIRED=1 blood test   # needs Docker: postgres_tests.blood runs Postgres
 ```
 
+`browser_tests.blood` needs Node, Playwright (`playwright` or `playwright-core` where Node finds it: `NODE_PATH`) and Chrome or Chromium (`/usr/bin/google-chrome`, or `CHROME`); `SIGNIN_SHOTS=<dir>` keeps its screenshots. CI installs `playwright-core` and uses the runner's Chrome.
+
 ## Layout
 
 - `config.blood`: `signin.Config` (the settings and their defaults), `signin.Site` (the checked form everything takes), `signin.same_site_path` (`next`), `signin.same_origin`.
@@ -23,6 +25,8 @@ TESTCONTAINERS_REQUIRED=1 blood test   # needs Docker: postgres_tests.blood runs
 - `directory.blood`: `signin.Directory`, which the app writes, `Directory.List`, `signin.address_of`.
 - `store.blood`: `signin.Store` and `Store.Memory`; `sql_store.blood`: `Store.Sql` and `signin.migrate` (its own `signin_migrations`).
 - `pages.blood`: `signin.Look`, `Look.Plain` and the library's templates; `letters.blood`: `signin.Letters` and `Letters.Plain`.
+- `code_page.blood`: the code page's inline script and style (`signin.CODE_SCRIPT`, `signin.CODE_STYLE`), their CSP hashes (`signin.script_hash`, `signin.style_hash`) and `signin.page_policy`, the library pages' Content-Security-Policy. `code_page_tests.blood` checks the page's HTML, that the header's hashes are those of the page's script and style, and Resend code.
+- `browser_tests.blood` and `browser/code_page_test.mjs`: the code page in headless Chrome, through `example.Browsed` on a free port.
 - `flow.blood`: `signin.routes`, `signin.handle`, `signin.session`, `signin.session_of`, `signin.end_sessions`, `signin.tidy`.
 - `example_tests.blood`: `example.Server` (an `http.App` that plugs the library in, the README's), `example.Exchanged`, `example.Worker`, `example.Recorded` (a directory that records `signed_in` in SQLite), and a browser to drive them; `flow_tests.blood` runs each rule through them.
 - `store_tests.blood`: `signin.store_rules`, run on `Store.Memory` and SQLite there and on Postgres in `postgres_tests.blood`, which returns early when `testcontainers.should_run()` is `false` and fails instead with `TESTCONTAINERS_REQUIRED=1`, which CI sets.
@@ -47,3 +51,5 @@ TESTCONTAINERS_REQUIRED=1 blood test   # needs Docker: postgres_tests.blood runs
 - `sql.migrate` isn't used for the library's tables: it records every version in `schema_migrations`, which the app's migrations use, so `signin.migrate` keeps its own `signin_migrations`.
 - `signin.Store` and `signin.Directory` aren't `shareable`: `Store.Sql` needs `sql.Db`, which isn't. A `WorkerHandler` app provides them for each request (`example.Worker`).
 - Postgres is `postgres:18-alpine`, the version the servers run.
+- `signin.CODE_SCRIPT` (`code_page.blood`) is JavaScript, against zen-of-projects' "Blood, not JavaScript", on purpose, for ease of integration: it's inline in the code page and allowed by its hash, so an app needs no routes, assets or `'wasm-unsafe-eval'` for it. It uses the DOM (`document`, `input`/`keydown`/`pageshow` events, `HTMLFormElement.requestSubmit`, `setSelectionRange`), which Blood 0.0.30 has no binding for outside blood-web. Revisit once blood-web or Blood has a small DOM binding that an inline or same-origin module can use.
+- `browser/code_page_test.mjs` is JavaScript: the browser test needs Playwright.
