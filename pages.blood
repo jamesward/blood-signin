@@ -65,29 +65,37 @@ pub struct signin.AskForm {
     app_name: str
 }
 
-/// The second step: the code, or the link.
+/// The second step: the code, or the link. The code's field is one, labelled, that takes the
+/// whole code; `CODE_SCRIPT` shows it in six boxes and sends the form once it's typed.
 @derive(whatwg.Template)
 @whatwg.Template(src: """
-    <p>If {{address}} may sign in here, a mail is on its way with a link and a code. Open the link in any browser, or type the code here. Either works once, for {{minutes}} minutes.</p>
-    <form method="post" action="{{action}}">
+    {{style}}
+    <div class="signin-code">
+    <p>If {{address}} may sign in here, a mail with a code is on its way. Type the code, or open the link in the mail. Either works once, for {{minutes}} minutes.</p>
+    {{#if notice as n}}<p role="status">{{n}}</p>{{/if}}
+    <div class="signin-entry">
+    <form method="post" action="{{action}}" class="signin-enter">
     <label for="signin-code">Code</label>
     <input id="signin-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="12" required>
-    <button type="submit">Sign in</button>
+    <button type="submit" class="signin-submit">Sign in</button>
     </form>
-    <form method="post" action="{{again}}">
-    <input type="hidden" name="address" value="{{address}}">
-    <input type="hidden" name="next" value="{{next}}">
-    <button type="submit">Send another mail</button>
+    <form method="post" action="{{resend}}" class="signin-resend">
+    <button type="submit">Resend code</button>
     </form>
+    </div>
     <p><a href="{{start}}">Use another address</a></p>
+    </div>
+    {{script}}
     """)
 pub struct signin.CodeForm {
     address: str
     minutes: u64
+    notice: Option<str>
     action: html.Url
-    again: html.Url
+    resend: html.Url
     start: html.Url
-    next: str
+    style: html.Html
+    script: html.Html
 }
 
 /// The second step when the address wasn't kept between steps, where the code works in any

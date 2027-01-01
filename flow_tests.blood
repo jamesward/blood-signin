@@ -233,7 +233,7 @@ test "flow: a POST from elsewhere, or from nowhere, is refused" {
     provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
         example.start_clock()
         let form = "Content-Type: application/x-www-form-urlencoded\r\n"
-        for path in ["/signin", "/signin/code", "/signin/link", "/signin/out"] {
+        for path in ["/signin", "/signin/code", "/signin/link", "/signin/out", "/signin/resend"] {
             assert http.call(.Post, path, form, "address=ann%40example.com").status == 403
             assert http.call(.Post, path, "${form}Origin: https://evil.example\r\nSec-Fetch-Site: same-origin\r\n", "address=ann%40example.com").status == 403
             assert http.call(.Post, path, "${form}Origin: null\r\n", "address=ann%40example.com").status == 403

@@ -1,0 +1,77 @@
+/// The code page in a real browser: `browser/code_page_test.mjs` drives it in headless Chromium,
+/// through Playwright, against the example server on a free port.
+namespace example
+
+/// The example's routes, and one that answers the latest mailed code, for the script to type.
+pub const example.MAILED: u32 = 2
+
+pub layer example.Browsed(s: signin.Site): http.App needs { signin.Directory, signin.Store, signin.Look, signin.Letters, smtp.Outbox, smtp.Mailer, smtp.Sent, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", example.HOME)?
+        b.add(.Get, "/test/code", example.MAILED)?
+        signin.routes(s, mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        if signin.handle(s, req, "") is .Some(r) { return r }
+        if req.route_id() == example.MAILED {
+            let _ = smtp.send_waiting()
+            let sent = smtp.Sent.all()
+            return http.Response.text(200, if sent.is_empty() { "" } else { example.code_in(sent[sent.len() - 1]) })
+        }
+        let who = (try signin.session(s, req)).ok() ?? .None
+        let .Some(se) = who else { return http.Response { status: 303, content_type: "text/plain", headers: "Location: ${s.sign_in_path("/")}\r\n", body: .Text("") } }
+        se.attach(http.Response.text(200, "Hello ${se.account}"))
+    }
+}
+
+/// Node, Playwright (`playwright` or `playwright-core` where Node finds it, as `NODE_PATH` says)
+/// and Chrome or Chromium (`CHROME` names one) run it. `SIGNIN_SHOTS` names a directory for its
+/// screenshots.
+@timeout(ms: 180_000)
+test "browser: the code page's boxes, pasting, sending itself once, Resend code, and without script" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited } {
+        let said = example.serve_and_browse()?
+        if said != "ok\n" { std.sys.Stdio.eprintln(said) }
+        assert said == "ok\n"
+    }
+}
+
+/// Serves while the script runs, and answers what it printed.
+priv fn example.serve_and_browse() -> str needs { crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    // The page's address, which `Origin` has to match, has the port: a free one, found by binding and letting go.
+    let (probe, probed) = http.BoundServer.bind(.{})?
+    let port = probe.port()
+    probed.release()
+    http.BoundServer.close(move probe)
+    let url = "http://localhost:${port}"
+    let site = signin.Site.from(signin.Config { public_url: url.clone(), ..example.config(.ThisBrowser) }) catch { e => return "sign-in: ${e.why}" }
+    let people: Vec<(str, str)> = [("ann@example.com", "Ann"), ("bob@example.com", "Bob"), ("cat@example.com", "Cat")]
+    provide { std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(people), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain } {
+        provide { example.Browsed(site), http.Exchange.FromApp, http.SseHub.None, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+            let (srv, handle) = http.BoundServer.bind(.{ port, drain_ms: 200 })?
+            defer handle.release()
+            let ours = handle.share()
+            defer ours.release()
+            let cmd = std.sys.command("node")
+            std.sys.arg(mut cmd, "browser/code_page_test.mjs")
+            std.sys.arg(mut cmd, url)
+            if std.sys.Env.var("SIGNIN_SHOTS") is .Some(dir) { std.sys.arg(mut cmd, dir) }
+            std.sys.timeout(mut cmd, 150_000_000_000)
+            scope {
+                let browsing = fork {
+                    let said = match try { std.sys.Process.run_status(cmd)? } {
+                        .Ok(o) => "${o.stdout}${o.stderr}"
+                        .Err(e) => "node didn't start: ${e}"
+                    }
+                    ours.shutdown()
+                    said
+                }
+                let served: Option<()> = try srv.run()
+                let said = std.tasks.Task.join(move browsing).ok() ?? "the task failed"
+                if served is .Some(_) { said } else { "the server failed: ${said}" }
+            }
+        }
+    }
+}

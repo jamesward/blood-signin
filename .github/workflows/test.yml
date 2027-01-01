@@ -24,6 +24,9 @@ jobs:
       # only what changed (a new Blood release runs everything).
       - uses: jamesward/better-cache-action@v1
 
+      # Drives the runner's own Chrome in the browser test.
+      - run: npm install --global playwright-core && echo "NODE_PATH=$(npm root --global)" >> "$GITHUB_ENV"
+
       - run: blood --version
       # Fetch the dependencies `package.lock` pins.
       - run: blood pkg fetch

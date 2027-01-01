@@ -2,7 +2,7 @@
 namespace signin
 
 /// How many route ids the library takes, from `Config.first_route` up.
-pub const signin.ROUTE_COUNT: u32 = 8
+pub const signin.ROUTE_COUNT: u32 = 9
 
 @derive(Copy, Eq)
 priv enum signin.Route {
@@ -22,9 +22,11 @@ priv enum signin.Route {
     Out
     /// `GET <prefix>/dev`: signs in without mail, in development.
     Dev
+    /// `POST <prefix>/resend`: mails a new code to the address of the step's cookie.
+    Resend
 }
 
-priv const ROUTES: [(http.Method, str, signin.Route); 8] = [
+priv const ROUTES: [(http.Method, str, signin.Route); 9] = [
     (.Get, "", .Ask),
     (.Post, "", .Asked),
     (.Get, "/code", .Code),
@@ -33,6 +35,7 @@ priv const ROUTES: [(http.Method, str, signin.Route); 8] = [
     (.Post, "/link", .Linked),
     (.Post, "/out", .Out),
     (.Get, "/dev", .Dev),
+    (.Post, "/resend", .Resend),
 ]
 
 /// Adds the library's routes to the app's router, with ids from `Config.first_route` on, each
@@ -184,9 +187,10 @@ pub fn signin.handle(s: signin.Site, req: http.Request, client: str) -> Option<h
     }
 }
 
-/// Headers of every answer: never cached, no referrer beyond this site, no sniffing.
+/// Headers of every answer: never cached, no referrer beyond this site, no sniffing, and
+/// `signin.page_policy()`, which an app may replace with its own.
 priv fn signin.guarded(move r: http.Response) -> http.Response {
-    r.with_header("Cache-Control", "no-store").with_header("Referrer-Policy", "same-origin").with_header("X-Content-Type-Options", "nosniff")
+    r.with_header("Cache-Control", "no-store").with_header("Referrer-Policy", "same-origin").with_header("X-Content-Type-Options", "nosniff").with_header("Content-Security-Policy", signin.page_policy())
 }
 
 /// The most bytes of a form.
@@ -212,13 +216,16 @@ priv fn signin.answer(s: signin.Site, route: signin.Route, req: http.Request, cl
         .Asked => signin.ask(s, req, form, client)?,
         .Code => {
             if s.pending(req, form) is .Some(p) {
+                let notice: Option<str> = if problem.is_none() && signin.field(query, "n") == "resent" { .Some("A new code is on its way. Only the newest one works.") } else { .None }
                 let page = s.show(if problem.is_some() { 400 } else { 200 }, "Check your mail", s.said(problem), whatwg.render(signin.CodeForm {
                     address: p.address.clone(),
                     minutes: (s.config.lifetimes.login_ms / 60_000).to_u64(),
+                    notice,
                     action: s.url("/code"),
-                    again: s.url(""),
+                    resend: s.url("/resend"),
                     start: s.url(""),
-                    next: p.next.clone(),
+                    style: signin.code_style(),
+                    script: signin.code_script(),
                 }))
                 return page.with_added_header("Set-Cookie", s.check_cookie())
             }
@@ -242,6 +249,7 @@ priv fn signin.answer(s: signin.Site, route: signin.Route, req: http.Request, cl
             signin.go(s.config.prefix).with_added_header("Set-Cookie", s.set_cookie("", "", 0))
         },
         .Dev => signin.dev(s, req, query)?,
+        .Resend => signin.resend(s, req, client)?,
     }
 }
 
@@ -250,14 +258,40 @@ priv fn signin.answer(s: signin.Site, route: signin.Route, req: http.Request, cl
 priv fn signin.ask(s: signin.Site, req: http.Request, form: [(str, str)], client: str) -> http.Response needs { signin.Directory, signin.Store, signin.Letters, smtp.Outbox, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { signin.Unavailable } {
     let next = signin.path_or_empty(signin.field(form, "next"))
     let .Some(address) = signin.address_of(signin.field(form, "address")) else { return signin.go(s.with_problem("", .Address, next)) }
+    let p = signin.Pending { browser: signin.new_secret()?, address, next: next.clone() }
+    if !signin.mail(s, p, client)? { return signin.go(s.with_problem("", .Slow, next)) }
+    let cookies_on = s.cookie_of(req, "-check").is_some() || s.cookie_of(req, "-signin").is_some() || s.cookie_of(req, "").is_some()
+    let to = if cookies_on { "${s.config.prefix}/code" } else { s.with_problem("/code", .Cookies, "") }
+    signin.go(to).with_added_header("Set-Cookie", s.pending_cookie(p))
+}
+
+/// `POST <prefix>/resend`: a new link and code for the address of the step's cookie, in place of
+/// the last ones, counted against the same limits as asking, and answered the same whether or
+/// not the address is someone's. The browser keeps its secret, so the new code is found as the
+/// old one was, and the old one stops working.
+priv fn signin.resend(s: signin.Site, req: http.Request, client: str) -> http.Response needs { signin.Directory, signin.Store, signin.Letters, smtp.Outbox, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { signin.Unavailable } {
+    let .Some(p) = s.pending(req, []) else { return signin.go(s.config.prefix) }
+    if !signin.mail(s, p, client)? { return signin.go(s.with_problem("/code", .Slow, "")) }
+    signin.go("${s.config.prefix}/code?n=resent").with_added_header("Set-Cookie", s.pending_cookie(p))
+}
+
+/// The cookie between the steps, for as long as a login lives.
+priv fn signin.Site.pending_cookie(s: signin.Site, p: signin.Pending) -> str {
+    s.set_cookie("-signin", signin.pending_value(p.browser, p.address, p.next), (s.config.lifetimes.login_ms / 1000).to_u64())
+}
+
+/// Counts a mail to `p.address` against the limits, then, unless one is reached (`false`), keeps
+/// a new login for `p.browser`, and queues its mail when the address is someone's. The same work
+/// either way: only `smtp.Outbox.put` differs.
+priv fn signin.mail(s: signin.Site, p: signin.Pending, client: str) -> bool needs { signin.Directory, signin.Store, signin.Letters, smtp.Outbox, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { signin.Unavailable } {
+    let (browser, address, next) = (p.browser.clone(), p.address.clone(), p.next.clone())
     let now = signin.now_ms()
     let l = s.config.limits
     // All counted before the directory is asked, so that a limit tells nobody who has an account.
     if !s.count("client\n$client", l.client, now)? || !s.count("address\n$address", l.address, now)? || !s.count("day\n$address", l.address_day, now)? {
         std.Log.log(.Info, "signin", "Sign-in refused", [.Str("why", "limit")])
-        return signin.go(s.with_problem("", .Slow, next))
+        return false
     }
-    let browser = signin.new_secret()?
     let link = signin.new_secret()?
     let code = signin.new_code()?
     let selector = s.selector(browser, address)?
@@ -274,9 +308,7 @@ priv fn signin.ask(s: signin.Site, req: http.Request, form: [(str, str)], client
         // The same answer all the same: a different one would say that the address is someone's.
         std.Log.log(.Error, "signin", "Sign-in mail not sent", [.Str("why", "the outbox is full")])
     }
-    let cookies_on = s.cookie_of(req, "-check").is_some() || s.cookie_of(req, "-signin").is_some() || s.cookie_of(req, "").is_some()
-    let to = if cookies_on { "${s.config.prefix}/code" } else { s.with_problem("/code", .Cookies, "") }
-    signin.go(to).with_added_header("Set-Cookie", s.set_cookie("-signin", signin.pending_value(browser, address, next), (s.config.lifetimes.login_ms / 1000).to_u64()))
+    true
 }
 
 /// `POST <prefix>/code`.
@@ -458,3 +490,9 @@ priv fn signin.Site.cookie_in(s: signin.Site, header: str, suffix: str) -> Optio
     if v is .Some(t) && t.is_empty() { return .None }
     v
 }
+
+/// The style element of the code page.
+priv fn signin.code_style() -> html.Html { html.Html.raw_trusted("<style>${signin.CODE_STYLE}</style>") }
+
+/// The script element of the code page, after its form.
+priv fn signin.code_script() -> html.Html { html.Html.raw_trusted("<script>${signin.CODE_SCRIPT}</script>") }

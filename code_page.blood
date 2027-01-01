@@ -1,0 +1,88 @@
+/// The code page's six boxes: the inline script that draws them over the code field, its style,
+/// and the hashes that a Content-Security-Policy allows them by.
+namespace signin
+
+/// The code page's script, inline. One field takes the code, lying unseen over six boxes that
+/// only show it, so that pasting (with spaces or dashes too), the browser's one-time-code autofill
+/// and deleting work as in any field, and a screen reader meets one labelled field. The form
+/// sends itself once the field has six digits, once: a page shown again starts empty. Without
+/// script the page is the plain field and its button. JavaScript, against "Blood, not
+/// JavaScript", on purpose (`AGENTS.md`, "Exceptions").
+pub const signin.CODE_SCRIPT: str = r##"(() => {
+  const field = document.getElementById('signin-code'), form = field && field.form
+  if (!form) return
+  const around = document.createElement('div'), boxes = document.createElement('div')
+  around.className = 'signin-boxes'
+  boxes.setAttribute('aria-hidden', 'true')
+  for (let i = 0; i < 6; i++) boxes.append(document.createElement('span'))
+  field.replaceWith(around)
+  around.append(boxes, field)
+  // A pasted code may have spaces or dashes in it, which the digits are taken out of.
+  field.removeAttribute('maxlength')
+  form.classList.add('signin-auto')
+  let sent = false
+  function show(typed) {
+    const digits = field.value.replace(/\D/g, '').slice(0, 6)
+    if (field.value !== digits) field.value = digits
+    const focused = document.activeElement === field
+    Array.from(boxes.children).forEach((box, i) => {
+      box.textContent = digits[i] || ''
+      box.classList.toggle('next', focused && i === Math.min(digits.length, 5))
+    })
+    if (digits.length < 6) sent = false
+    else if (typed && !sent) { sent = true; form.requestSubmit() }
+  }
+  // The boxes fill from the left, so the caret stays at the end.
+  const atEnd = () => { const n = field.value.length; if (field.selectionStart !== n || field.selectionEnd !== n) field.setSelectionRange(n, n) }
+  field.addEventListener('input', () => show(true))
+  field.addEventListener('focus', () => { atEnd(); show(false) })
+  field.addEventListener('blur', () => show(false))
+  field.addEventListener('select', atEnd)
+  field.addEventListener('pointerup', atEnd)
+  field.addEventListener('keydown', e => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End', 'ArrowUp', 'ArrowDown'].includes(e.key)) e.preventDefault() })
+  // Shown again, by Back or by a reload that keeps what was typed, the page starts empty, so that
+  // the same code isn't sent twice.
+  addEventListener('pageshow', () => { field.value = ''; sent = false; field.focus(); show(false) })
+  show(false)
+})()
+"##
+
+/// The code page's style, inline, so that `signin.Look.Plain` and an app's look both have it. An
+/// app restyles the boxes by their classes (`.signin-boxes span`, `span.next`, `.signin-resend
+/// button`) with rules more specific than these, or later.
+pub const signin.CODE_STYLE: str = r##"
+.signin-code { text-align: center }
+:where(body:has(.signin-code) h1) { text-align: center }
+.signin-entry { display: inline-block; text-align: left }
+.signin-auto label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+.signin-auto .signin-submit { display: none }
+.signin-boxes { position: relative; width: max-content; margin: 1.25em 0 .75em }
+.signin-boxes > div { display: flex; gap: clamp(8px, 4vw, 22px) }
+.signin-boxes span { display: grid; place-items: center; box-sizing: border-box; width: clamp(38px, 11vw, 42px); height: clamp(38px, 11vw, 42px); font-size: 20px; font-variant-numeric: tabular-nums; color: inherit; background: transparent; border: 1px solid #c2c2c2; border-radius: 7px }
+.signin-boxes span.next { border-color: #1a73e8; box-shadow: 0 0 0 3px rgba(26, 115, 232, .2) }
+.signin-boxes > input { position: absolute; inset: 0; box-sizing: border-box; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; color: transparent; caret-color: transparent; font-size: 16px; letter-spacing: 0; outline: none; appearance: none }
+.signin-boxes > input::selection { background: none }
+.signin-resend { margin: 0 }
+.signin-resend button { padding: 0; border: 0; background: none; color: LinkText; font: inherit; font-size: .875em; cursor: pointer }
+.signin-resend button:hover { text-decoration: underline }
+"##
+
+/// The Content-Security-Policy source that allows `CODE_SCRIPT` and nothing else: its hash,
+/// quoted, for `script-src` on the library's pages.
+pub fn signin.script_hash() -> str { signin.csp_hash(signin.CODE_SCRIPT) }
+
+/// The same for `CODE_STYLE`, for `style-src`.
+pub fn signin.style_hash() -> str { signin.csp_hash(signin.CODE_STYLE) }
+
+/// `'sha256-<base64>'` of `text`, as a Content-Security-Policy names an inline element's text.
+priv fn signin.csp_hash(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    "'sha256-${std.enc.base64_str(digest, .Standard)}'"
+}
+
+/// The Content-Security-Policy of the library's pages, when the app sets none of its own: its
+/// pages and their `signin.Look.Plain` layout need only this. An app that sets its own on these
+/// pages adds `signin.script_hash()` to `script-src` and `signin.style_hash()` to `style-src`.
+pub fn signin.page_policy() -> str {
+    "default-src 'none'; script-src ${signin.script_hash()}; style-src 'self' ${signin.style_hash()}; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+}

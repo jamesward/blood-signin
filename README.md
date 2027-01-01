@@ -123,7 +123,7 @@ there: `signin.routes(s, mut b, http.RoutePolicy { body_plan: .Worker {} })`.
 | `key` | (required) | At least 32 bytes (`openssl rand -hex 32`). From `SIGNIN_KEY` with `with_env_keys`. |
 | `previous_key` | `""` | The key being replaced (`SIGNIN_PREVIOUS_KEY`): its links, codes and sessions still work, and a session moves to `key` the first time it's seen. |
 | `app_name` | (required) | For pages and mail. |
-| `first_route` | `signin.FIRST_ROUTE` (4,000,000,000) | The first of the `signin.ROUTE_COUNT` (8) route ids the library takes. Set it if the app's ids reach that high. |
+| `first_route` | `signin.FIRST_ROUTE` (4,000,000,000) | The first of the `signin.ROUTE_COUNT` (9) route ids the library takes. Set it if the app's ids reach that high. |
 | `prefix` | `"/signin"` | Where its pages are. |
 | `home` | `"/"` | Where a sign-in goes with no `next`. |
 | `code_scope` | `.ThisBrowser` | Where the code works. |
@@ -158,12 +158,36 @@ Under `prefix`:
 | `POST /signin` | Mails a link and a code, then redirects to `/signin/code`. |
 | `GET /signin/code` | The code form, for the address in the step's cookie. |
 | `POST /signin/code` | Signs in with the code, or redirects back with what went wrong. |
+| `POST /signin/resend` | Mails a new link and code to the address in the step's cookie, in place of the last ones, under the same limits as `POST /signin`, then redirects to `/signin/code`. |
 | `GET /signin/link/{token}` | The link's page: a button, and nothing more. |
 | `POST /signin/link` | Signs in with the link. |
 | `POST /signin/out` | Signs out. |
 | `GET /signin/dev?as=<address>&key=<dev_key>` | Signs in without mail, when `dev_key` is set; 404 otherwise. |
 
 They're pages for a browser, with forms: there's no JSON API.
+
+### The code page
+
+The code is one field, labelled "Code", with `autocomplete="one-time-code"` and
+`inputmode="numeric"`, and a button: that's the page without script, and what a screen reader
+meets. A small inline script (`signin.CODE_SCRIPT`) lays the field, unseen, over six boxes that
+show what it holds, so typing fills them from the left, Backspace empties them, and pasting a
+whole code ("123 456", "123-456") or the browser's one-time-code autofill fills all six. Once the
+field has six digits the form sends itself, once: shown again by Back, the page starts empty.
+Under the boxes, **Resend code** posts to `/signin/resend`.
+
+Its style is inline too (`signin.CODE_STYLE`), so `signin.Look.Plain` and the app's look both
+have it. To restyle the boxes, write rules for `.signin-boxes span` (and `span.next`, the box the
+next digit goes in) and `.signin-resend button` that are more specific than the library's.
+
+Every page of the library has `Content-Security-Policy: ${signin.page_policy()}`, which allows
+the script and the style by their hashes and nothing inline besides. An app that sets its own
+policy on these pages adds `signin.script_hash()` to its `script-src` and `signin.style_hash()` to
+its `style-src` (each is a quoted `'sha256-...'`):
+
+```blood
+let policy = "default-src 'none'; script-src ${signin.script_hash()}; style-src 'self' ${signin.style_hash()}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+```
 
 After signing in, the browser goes to `next` if it's a path on this site (one `/` first, no `//`,
 no backslash, no space or control character), else to `home`. Errors are shown on the page they
@@ -292,5 +316,10 @@ What it doesn't:
 
 ```bash
 blood pkg fetch && blood check && blood lint
-TESTCONTAINERS_REQUIRED=1 blood test   # needs Docker, for Postgres
+TESTCONTAINERS_REQUIRED=1 blood test   # needs Docker, for Postgres, and Node with Playwright and Chrome
 ```
+
+`browser_tests.blood` drives the code page in headless Chrome (`browser/code_page_test.mjs`,
+through Playwright): Node finds `playwright` or `playwright-core` (`NODE_PATH`), and `CHROME` names
+a Chrome or Chromium other than `/usr/bin/google-chrome`. `SIGNIN_SHOTS=<dir>` keeps its
+screenshots.
