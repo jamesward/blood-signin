@@ -123,7 +123,15 @@ pub fn signin.Session.renewed(se: signin.Session) -> bool { se.renewal.is_some()
 /// The session of `req`, if it has one that works and the directory still allows its account.
 /// A session older than `renew_after_ms` is renewed: `Session.attach` adds its new cookie.
 pub fn signin.session(s: signin.Site, req: http.Request) -> Option<signin.Session> needs { signin.Store, signin.Directory, std.sys.Clock, crypto.Crypto } fails { signin.Unavailable } {
-    let .Some(token) = s.cookie_of(req, "") else { return .None }
+    signin.session_of(s, req.header("cookie") ?? "")?
+}
+
+/// `signin.session` by a request's `Cookie` header alone, for code that gets the header and not
+/// the request: a service method that `@derive(http.Api)` hands the header to. The answer to the
+/// request still needs `Session.attach` for a renewal, so the app's handler asks `signin.session`
+/// too, or renewals are lost (the session then ends `session_ms` after its last renewal).
+pub fn signin.session_of(s: signin.Site, cookie_header: str) -> Option<signin.Session> needs { signin.Store, signin.Directory, std.sys.Clock, crypto.Crypto } fails { signin.Unavailable } {
+    let .Some(token) = s.cookie_in(cookie_header, "") else { return .None }
     if !signin.is_secret(token) { return .None }
     let now = signin.now_ms()
     let hashes = s.hashes(.Session, token)?
@@ -441,7 +449,11 @@ priv fn signin.Site.check_cookie(s: signin.Site) -> str { s.set_cookie("-check",
 
 /// A cookie's value, by the one name that the scheme of `public_url` implies.
 priv fn signin.Site.cookie_of(s: signin.Site, req: http.Request, suffix: str) -> Option<str> {
-    let header = req.header("cookie") ?? ""
+    s.cookie_in(req.header("cookie") ?? "", suffix)
+}
+
+/// The same, from a `Cookie` header.
+priv fn signin.Site.cookie_in(s: signin.Site, header: str, suffix: str) -> Option<str> {
     let v = http.Cookie.get(header, s.cookie_name(suffix))
     if v is .Some(t) && t.is_empty() { return .None }
     v

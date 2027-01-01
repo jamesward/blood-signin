@@ -84,6 +84,10 @@ pub layer example.Server(s: signin.Site): http.App needs { signin.Directory, sig
   `s.sign_out_path()` is the `action` of a sign-out form (a `POST`).
 - `signin.same_origin(s, req)` is the check the library makes on its own forms: use it on the
   app's.
+- `signin.session_of(s, cookie_header)` is `signin.session` for code that has only the request's
+  `Cookie` header, such as a service that `@derive(http.Api)` hands it to
+  (`@http.headers(who: "Cookie")`). It renews the session the same, but only a handler that has
+  the answer can `attach` the new cookie: ask `signin.session` there too.
 - Log requests by their route pattern (`req.route_pattern()`), not their path: a link's path
   holds its token.
 
