@@ -1,0 +1,41 @@
+/// Who may sign in: the app says, as there's no signing up.
+namespace signin
+
+/// Someone who may sign in: the app's own id for them, and the name a mail greets them by.
+@derive(Show)
+pub struct signin.Account {
+    pub id: str
+    /// Empty for none: the mail then greets nobody by name.
+    pub name: str = ""
+}
+
+/// The app's people, as the library asks about them.
+pub service signin.Directory {
+    /// Who may sign in with `address`: trimmed, lower case and `smtp.is_address` already.
+    /// `None` for nobody, and for someone who may not sign in now (disabled, without consent,
+    /// off an allow-list).
+    fn find(address: str) -> Option<signin.Account> fails { signin.Unavailable }
+    /// Whether account `id` may still be signed in. Asked on every session lookup and before
+    /// each sign-in, so that shutting someone out works at once.
+    fn allows(id: str) -> bool fails { signin.Unavailable }
+}
+
+/// Accounts in a list, for tests and for an app whose people are a setting (an allow-list).
+/// The id of each is its address.
+pub layer signin.Directory.List(move accounts: Vec<(str, str)>): signin.Directory {
+    fn find(address: str) -> Option<signin.Account> fails { signin.Unavailable } {
+        for (a, name) in accounts { if a == address { return .Some(signin.Account { id: a.clone(), name: name.clone() }) } }
+        .None
+    }
+
+    fn allows(id: str) -> bool fails { signin.Unavailable } {
+        for (a, _) in accounts { if a == id { return true } }
+        false
+    }
+}
+
+/// `address` as the library compares it: trimmed and in lower case, when it's an address at all.
+pub fn signin.address_of(typed: str) -> Option<str> {
+    let a = std.text.ascii_lower_str(typed.trim())
+    if smtp.is_address(a) { .Some(a) } else { .None }
+}

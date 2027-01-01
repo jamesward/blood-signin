@@ -1,0 +1,195 @@
+/// A small server that plugs the library in, as an app would, and a browser to drive it with.
+/// `flow_tests.blood` and `readme_tests.blood` run it.
+namespace example
+
+/// The example's own routes. Ids from `example.SIGNIN` on are the library's.
+pub const example.HOME: u32 = 0
+pub const example.NOTE: u32 = 1
+pub const example.SIGNIN: u32 = 100
+
+/// Its people, as an app's directory would find them: the address, and a name.
+pub fn example.people() -> Vec<(str, str)> { [("ann@example.com", "Ann"), ("bob@example.com", "")] }
+
+pub layer example.Server(s: signin.Site): http.App needs { signin.Directory, signin.Store, signin.Look, signin.Letters, smtp.Outbox, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", example.HOME)?
+        b.add(.Post, "/note", example.NOTE)?
+        signin.routes(s, mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        // The proxy in front appends the client's address to `X-Forwarded-For`: its last hop.
+        let client = example.last_hop(req.header("x-forwarded-for") ?? "")
+        if signin.handle(s, req, client) is .Some(r) { return r }
+        let who = try signin.session(s, req)
+        let .Ok(found) = who else { return http.Response.text(503, "Try again in a minute.") }
+        let .Some(se) = found else {
+            let path = std.text.from_utf8_lossy(req.path())
+            return http.Response { status: 303, content_type: "text/plain", headers: "Location: ${s.sign_in_path(path)}\r\n", body: .Text("") }
+        }
+        let r = match req.route_id() {
+            example.NOTE => if signin.same_origin(s, req) { http.Response.text(200, "Noted.") } else { http.Response.text(403, "Not from here.") },
+            _ => http.Response.text(200, "Hello ${se.account}. Sign out: POST ${s.sign_out_path()}"),
+        }
+        se.attach(move r)
+    }
+}
+
+priv fn example.last_hop(xff: str) -> str {
+    let hops = xff.split(",")
+    hops[hops.len() - 1].trim()
+}
+
+pub const example.URL: str = "https://app.example"
+pub const example.KEY: str = "an example key, at least 32 bytes long"
+pub const example.DEV_KEY: str = "a dev key for this run"
+
+pub fn example.config(scope: signin.CodeScope) -> signin.Config {
+    signin.Config {
+        public_url: example.URL,
+        key: std.Redacted.new(example.KEY.clone()),
+        app_name: "Example",
+        first_route: example.SIGNIN,
+        code_scope: scope,
+        dev_key: std.Redacted.new(example.DEV_KEY.clone()),
+    }
+}
+
+/// A browser: the cookies it keeps, and the address it sends from.
+pub struct example.Browser {
+    pub jar: http.CookieJar
+    pub ip: str
+    /// Whether it keeps cookies at all.
+    pub keeps: bool = true
+    pub https: bool = true
+}
+
+pub fn example.browser(ip: str) -> example.Browser needs { std.sys.Random } fails { std.sys.IoError } {
+    example.Browser { jar: http.CookieJar.new()?, ip: ip.clone() }
+}
+
+/// Each `Set-Cookie` of `r`.
+pub fn example.set_cookies(r: http.Response) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in r.headers.split("\r\n") {
+        if std.text.ascii_lower_str(line).starts_with("set-cookie:") { out.push(line["set-cookie:".len()..].trim()) }
+    }
+    out
+}
+
+/// The `Set-Cookie` of `r` for cookie `name`, if there is one.
+pub fn example.set_cookie(r: http.Response, name: str) -> Option<str> {
+    for c in example.set_cookies(r) { if c.starts_with("$name=") { return .Some(c.clone()) } }
+    .None
+}
+
+pub fn example.Browser.take(mut b: example.Browser, r: http.Response) {
+    if !b.keeps { return }
+    for c in example.set_cookies(r) { let _ = b.jar.store_set_cookie("app.example", "/", b.https, c, 0) }
+}
+
+pub fn example.Browser.cookie(b: example.Browser) -> str { b.jar.cookie_header("app.example", "/", b.https, 0) ?? "" }
+
+pub fn example.Browser.get(mut b: example.Browser, target: str) -> http.Response needs { http.App } {
+    let r = http.call(.Get, target, "Cookie: ${b.cookie()}\r\nX-Forwarded-For: ${b.ip}\r\n")
+    b.take(r)
+    r
+}
+
+/// A form's `POST`, as a browser sends it from the site's own page.
+pub fn example.Browser.post(mut b: example.Browser, target: str, body: str) -> http.Response needs { http.App } {
+    let r = http.call(.Post, target, "Origin: ${example.URL}\r\nContent-Type: application/x-www-form-urlencoded\r\nCookie: ${b.cookie()}\r\nX-Forwarded-For: ${b.ip}\r\n", body)
+    b.take(r)
+    r
+}
+
+/// Asks for a mail to `address`.
+pub fn example.Browser.ask(mut b: example.Browser, address: str) -> http.Response needs { http.App } {
+    let _ = b.get("/signin")
+    b.post("/signin", "address=${example.encoded(address)}")
+}
+
+pub fn example.encoded(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+pub fn example.body_of(r: http.Response) -> str { match r.body { .Text(t) => t.clone(), _ => "" } }
+
+pub fn example.location(r: http.Response) -> str { r.header("location") ?? "" }
+
+/// The mail sent since the last one taken, after the outbox is emptied.
+pub fn example.mail() -> Option<smtp.Message> needs { smtp.Outbox, smtp.Mailer, smtp.Sent, std.Log } {
+    let _ = smtp.send_waiting()
+    smtp.Sent.take()
+}
+
+/// The code in a sign-in mail.
+pub fn example.code_in(m: smtp.Message) -> str {
+    let at = m.text.find(" is ") ?? 0
+    m.text[(at + 4)..(at + 10)].clone()
+}
+
+/// The link's path in a sign-in mail.
+pub fn example.link_in(m: smtp.Message) -> str {
+    let at = m.text.find("/signin/link/") ?? 0
+    m.text[at..(at + 13 + 64)].clone()
+}
+
+/// Signs `b` in with a mail's link, as a person does: opens it, then presses its button.
+pub fn example.Browser.use_link(mut b: example.Browser, link: str) -> http.Response needs { http.App } {
+    let page = b.get(link)
+    let token = link["/signin/link/".len()..].clone()
+    if page.status != 200 { return page }
+    b.post("/signin/link", "token=$token")
+}
+
+/// Signs `b` in as `address`, with the mailed code.
+pub fn example.Browser.sign_in(mut b: example.Browser, address: str) -> bool needs { http.App, smtp.Outbox, smtp.Mailer, smtp.Sent, std.Log } {
+    let _ = b.ask(address)
+    let .Some(m) = example.mail() else { return false }
+    let r = b.post("/signin/code", "code=${example.code_in(m)}")
+    r.status == 303 && example.location(r) == "/"
+}
+
+/// What `GET /` says to `b`.
+pub fn example.Browser.home(mut b: example.Browser) -> str needs { http.App } { example.body_of(b.get("/")) }
+
+/// Asks for a mail to `address` from a new browser at `ip`.
+pub fn example.ask_from(ip: str, address: str) -> http.Response needs { http.App, std.sys.Random } fails { std.sys.IoError } {
+    let b = example.browser(ip)?
+    b.ask(address)
+}
+
+/// Uses `link` in a new browser at `ip`.
+pub fn example.link_from(ip: str, link: str) -> http.Response needs { http.App, std.sys.Random } fails { std.sys.IoError } {
+    let b = example.browser(ip)?
+    b.use_link(link)
+}
+
+/// The same, as an `http.Exchange`: the library's answer is its `.Reply`.
+pub layer example.Exchanged(s: signin.Site): http.Exchange needs { signin.Directory, signin.Store, signin.Look, signin.Letters, smtp.Outbox, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", example.HOME)?
+        signin.routes(s, mut b)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if signin.handle(s, req, "") is .Some(r) { return .Reply(r) }
+        let who = (try signin.session(s, req)).ok() ?? .None
+        .Reply(if who is .Some(se) { se.attach(http.Response.text(200, "Hello ${se.account}")) } else { http.Response.text(401, "Sign in.") })
+    }
+}
+
+/// And as an `http.WorkerHandler`, whose services are shared by the workers: the library's
+/// services, which aren't, are provided for each request, over a pool that is.
+pub layer example.Worker(s: signin.Site, pool: sql.pg.Pool): http.WorkerHandler needs { smtp.Outbox, std.Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        provide { sql.pg.Pooled(pool), signin.Store.Sql, signin.Directory.List(example.people()), signin.Look.Plain, signin.Letters.Plain } {
+            if signin.handle(s, req, "") is .Some(r) { return .Reply(r) }
+            .Reply(http.Response.text(404, "Not here."))
+        }
+    }
+}

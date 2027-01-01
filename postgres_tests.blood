@@ -1,0 +1,39 @@
+/// The store on Postgres, in Docker: the same rules as `store_tests.blood`.
+namespace signin
+
+/// Postgres as production runs it.
+pub fn signin.test_postgres() -> testcontainers.Spec {
+    testcontainers.Spec {
+        image: "postgres:18-alpine",
+        env: ["POSTGRES_PASSWORD=pw"],
+        ports: [5432],
+        wait: .Log { text: "PostgreSQL init process complete; ready for start up." },
+    }
+}
+
+pub fn signin.test_db(port: u16) -> sql.pg.PoolConfig fails { pg.Error } {
+    sql.pg.PoolConfig.from_pg(pg.Config.from_url("postgres://postgres:pw@127.0.0.1:$port/postgres?sslmode=disable")?)
+}
+
+/// Waits for the server to take queries.
+pub fn signin.wait_for_db() needs { sql.Db, std.sys.Clock } {
+    for _ in 0..100 {
+        if (try sql.scalar<i64>("SELECT 1::bigint", [])).is_ok() { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+test "store: in Postgres" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, testcontainers.Engine.Live } {
+        if !testcontainers.should_run()? { return }
+        testcontainers.with_container(signin.test_postgres()) { c =>
+            let port = c.host_port(5432)?
+            provide { sql.pg.Open(signin.test_db(port)?), signin.Store.Sql } {
+                signin.wait_for_db()
+                assert signin.migrate()? == 1
+                assert signin.migrate()? == 0
+                signin.store_rules()?
+            }
+        }?
+    }
+}

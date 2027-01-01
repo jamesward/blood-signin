@@ -1,0 +1,36 @@
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # Blood compiles through Clang and links with lld.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+
+      # Installs the toolchain the manifest pins (`toolchain:`).
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
+
+      # Compiled code and test results from the default branch's last run, so a run compiles and tests
+      # only what changed (a new Blood release runs everything).
+      - uses: jamesward/better-cache-action@v1
+
+      - run: blood --version
+      # Fetch the dependencies `package.lock` pins.
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      # The tests against Postgres use the runner's Docker daemon.
+      - run: blood test
+        env:
+          # A Docker test that can't reach the daemon fails instead of passing (testcontainers.should_run).
+          TESTCONTAINERS_REQUIRED: "1"

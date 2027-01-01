@@ -1,0 +1,105 @@
+/// What every store does, in memory and in SQLite. `postgres_tests.blood` runs the same on
+/// Postgres.
+namespace signin
+
+/// A time like now, in milliseconds.
+priv const T0: i64 = 1_800_000_000_000
+priv const MIN: i64 = 60_000
+
+priv fn signin.a_login(link: str, account: str, selector: str, code: str, expires: i64) -> signin.Login {
+    signin.Login { link: link.clone(), account: account.clone(), selector: selector.clone(), code: code.clone(), next: "/after", expires }
+}
+
+/// The rules every store keeps.
+pub fn signin.store_rules() needs { signin.Store } fails { signin.Unavailable } {
+    // Counters: at most `most` in the window, then again once it has passed.
+    for _ in 0..3 { assert signin.Store.count("a", 3, T0 - 15 * MIN, T0)? }
+    assert !signin.Store.count("a", 3, T0 - 15 * MIN, T0)?
+    assert signin.Store.count("b", 3, T0 - 15 * MIN, T0)?
+    assert signin.Store.count("a", 3, T0 + MIN, T0 + 16 * MIN)?
+
+    // A link works once, and not once it's expired.
+    signin.Store.save_login(signin.a_login("L1", "ann", "S1", "C1", T0 + 15 * MIN))?
+    let used = signin.Store.use_link("L1", T0)?
+    assert used is .Some(e) && e.account == "ann" && e.next == "/after"
+    assert signin.Store.use_link("L1", T0)? is .None
+    signin.Store.save_login(signin.a_login("L2", "ann", "S2", "C2", T0 + 15 * MIN))?
+    assert signin.Store.use_link("L2", T0 + 15 * MIN)? is .None
+
+    // A code: each try counts first, and after the last one even the right code doesn't work.
+    signin.Store.save_login(signin.a_login("L3", "bob", "S3", "C3", T0 + 15 * MIN))?
+    assert signin.Store.use_code("nobody", "C3", 5, T0)? is .Nothing
+    for _ in 0..4 { assert signin.Store.use_code("S3", "wrong", 5, T0)? is .Wrong }
+    let fifth = signin.Store.use_code("S3", "C3", 5, T0)?
+    assert fifth is .Used(e) && e.account == "bob"
+    assert signin.Store.use_code("S3", "C3", 5, T0)? is .Nothing
+
+    signin.Store.save_login(signin.a_login("L4", "cat", "S4", "C4", T0 + 15 * MIN))?
+    for _ in 0..5 { assert signin.Store.use_code("S4", "wrong", 5, T0)? is .Wrong }
+    assert signin.Store.use_code("S4", "C4", 5, T0)? is .Spent
+    // Spent tries never lock out the link.
+    assert signin.Store.use_link("L4", T0)? is .Some(_)
+
+    // Only the latest code of an account works; the links of the others still do.
+    signin.Store.save_login(signin.a_login("L5", "dan", "S5", "C5", T0 + 15 * MIN))?
+    signin.Store.save_login(signin.a_login("L6", "dan", "S6", "C6", T0 + 15 * MIN))?
+    assert signin.Store.use_code("S5", "C5", 5, T0)? is .Nothing
+    assert signin.Store.use_link("L5", T0)? is .Some(_)
+    assert signin.Store.use_code("S6", "C6", 5, T0)? is .Used(_)
+    // And of a selector, for an address that's nobody's.
+    signin.Store.save_login(signin.a_login("L7", "", "S7", "C7", T0 + 15 * MIN))?
+    signin.Store.save_login(signin.a_login("L8", "", "S7", "C8", T0 + 15 * MIN))?
+    assert signin.Store.use_code("S7", "C7", 5, T0)? is .Wrong
+    let nobody = signin.Store.use_code("S7", "C8", 5, T0)?
+    assert nobody is .Used(e) && e.account.is_empty()
+    // An expired code is nothing.
+    signin.Store.save_login(signin.a_login("L9", "eve", "S9", "C9", T0 + 15 * MIN))?
+    assert signin.Store.use_code("S9", "C9", 5, T0 + 15 * MIN)? is .Nothing
+
+    // Sessions: found until they expire, renewed under a new hash, ended one or all at once.
+    signin.Store.start_session("H1", "ann", T0, T0 + 30 * MIN)?
+    signin.Store.start_session("H2", "ann", T0, T0 + 30 * MIN)?
+    signin.Store.start_session("H3", "bob", T0, T0 + 30 * MIN)?
+    let kept = signin.Store.session("H1", T0 + MIN)?
+    assert kept is .Some(k) && k.account == "ann" && k.renewed == T0 && k.expires == T0 + 30 * MIN
+    assert signin.Store.session("H1", T0 + 30 * MIN)? is .None
+    signin.Store.renew("H1", "H1b", T0 + 10 * MIN, T0 + 60 * MIN)?
+    assert signin.Store.session("H1", T0 + MIN)? is .None
+    let renewed = signin.Store.session("H1b", T0 + 40 * MIN)?
+    assert renewed is .Some(k) && k.renewed == T0 + 10 * MIN
+    signin.Store.end_session("H3")?
+    assert signin.Store.session("H3", T0)? is .None
+    signin.Store.save_login(signin.a_login("L10", "ann", "S10", "C10", T0 + 15 * MIN))?
+    signin.Store.end_sessions("ann")?
+    assert signin.Store.session("H1b", T0)? is .None && signin.Store.session("H2", T0)? is .None
+    assert signin.Store.use_link("L10", T0)? is .None
+
+    // Tidying deletes what expired, and old counts.
+    signin.Store.start_session("H4", "fay", T0, T0 + MIN)?
+    signin.Store.save_login(signin.a_login("L11", "fay", "S11", "C11", T0 + MIN))?
+    signin.Store.tidy(T0 + 2 * MIN, T0 + 20 * MIN)?
+    assert signin.Store.session("H4", T0)? is .None
+    assert signin.Store.use_link("L11", T0)? is .None
+    for _ in 0..3 { assert signin.Store.count("a", 3, T0 - 15 * MIN, T0)? }
+}
+
+test "store: in memory" {
+    provide { signin.Store.Memory } { signin.store_rules()? }
+}
+
+test "store: in SQLite" {
+    provide { std.sys.Host, sql.sqlite.Memory, signin.Store.Sql } {
+        assert signin.migrate()? == 1
+        assert signin.migrate()? == 0
+        signin.store_rules()?
+    }
+}
+
+test "store: its migrations stay out of the app's" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql.migrate([sql.Migration { version: 1, name: "app", up: "CREATE TABLE people (id TEXT PRIMARY KEY)" }])?
+        assert signin.migrate()? == 1
+        assert sql.scalar<i64>("SELECT count(*) FROM schema_migrations", [])? == 1
+        assert sql.scalar<i64>("SELECT count(*) FROM signin_migrations", [])? == 1
+    }
+}

@@ -1,0 +1,222 @@
+/// What the library keeps: mailed links and codes, sessions and counters. Every secret in it is
+/// a hash (`signin.Site.hash`), and every time is milliseconds since 1970, passed in.
+namespace signin
+
+/// A mailed link and code, as kept.
+@derive(Show)
+pub struct signin.Login {
+    /// The link's hash.
+    pub link: str
+    /// The account, or empty for an address that's nobody's: its login is kept all the same, so
+    /// that asking takes the same work either way, and can never be used.
+    pub account: str
+    /// What finds the login when a code is typed: the hash of the browser's secret
+    /// (`.ThisBrowser`) or of the address (`.AnyBrowser`).
+    pub selector: str
+    /// The code's hash, bound to the selector.
+    pub code: str
+    /// Where to go after signing in with it.
+    pub next: str
+    pub expires: i64
+}
+
+/// A login that was used: whose, and where to go.
+@derive(Show)
+pub struct signin.Entry {
+    pub account: str
+    pub next: str
+}
+
+/// What came of typing a code.
+@derive(Show)
+pub enum signin.Tried {
+    Used(signin.Entry)
+    /// It isn't the code, and tries are left.
+    Wrong
+    /// Every try of the latest code is spent: only its link works now.
+    Spent
+    /// No code waits for this browser or address.
+    Nothing
+}
+
+/// A session, as kept.
+@derive(Show)
+pub struct signin.Kept {
+    pub account: str
+    pub expires: i64
+    /// When it was last renewed, or started.
+    pub renewed: i64
+}
+
+/// Where the library keeps its rows.
+pub service signin.Store {
+    /// Counts one more of `counter` at `now`, unless `most` were counted since `since`:
+    /// `false` then, and nothing is counted.
+    fn count(counter: str, most: u64, since: i64, now: i64) -> bool fails { signin.Unavailable }
+    /// Keeps `l`. The codes of the account's other logins, and of others with the same
+    /// selector, stop working: only the latest code works. Their links still do.
+    fn save_login(l: signin.Login) fails { signin.Unavailable }
+    /// Uses up the login of link hash `link`, if it's there and not expired.
+    fn use_link(link: str, now: i64) -> Option<signin.Entry> fails { signin.Unavailable }
+    /// Counts a try of the latest code for `selector`, then uses it up if it's `code`. A try
+    /// counts before the code is compared, and only `tries` count.
+    fn use_code(selector: str, code: str, tries: u64, now: i64) -> signin.Tried fails { signin.Unavailable }
+    fn start_session(hash: str, account: str, now: i64, expires: i64) fails { signin.Unavailable }
+    /// The session of hash `hash`, if it's there and not expired.
+    fn session(hash: str, now: i64) -> Option<signin.Kept> fails { signin.Unavailable }
+    /// Renews the session of hash `hash`, whose hash is `new_hash` from now on.
+    fn renew(hash: str, new_hash: str, now: i64, expires: i64) fails { signin.Unavailable }
+    fn end_session(hash: str) fails { signin.Unavailable }
+    /// Ends every session of `account`, and drops its logins.
+    fn end_sessions(account: str) fails { signin.Unavailable }
+    /// Deletes what expired by `now`, and counts from before `counted_before`.
+    fn tidy(now: i64, counted_before: i64) fails { signin.Unavailable }
+}
+
+@derive(Show)
+priv struct signin.MemSession {
+    hash: str
+    account: str
+    expires: i64
+    renewed: i64
+}
+
+@derive(Show)
+priv struct signin.MemLogin {
+    login: signin.Login
+    tries: u64
+}
+
+priv struct signin.Rows {
+    logins: Vec<signin.MemLogin> = []
+    sessions: Vec<signin.MemSession> = []
+    counts: Vec<(str, i64)> = []
+}
+
+priv fn signin.new_rows() -> std.sync.Shared<std.sync.Mutex<signin.Rows>> { std.sync.Shared.new_mutex<signin.Rows>(signin.Rows {}) }
+
+priv fn signin.close_rows(move rows: std.sync.Shared<std.sync.Mutex<signin.Rows>>) { std.sync.Shared.release_mutex(move rows) }
+
+/// Keeps the rows in memory, for tests and development: they go when the layer does.
+pub layer signin.Store.Memory: signin.Store {
+    let rows: std.sync.Shared<std.sync.Mutex<signin.Rows>> = signin.new_rows()
+    defer signin.close_rows(move rows)
+
+    fn count(counter: str, most: u64, since: i64, now: i64) -> bool fails { signin.Unavailable } {
+        std.sync.Shared.with_mutex(rows) { mut r =>
+            let n: u64 = 0
+            for (c, at) in r.counts { if c == counter && at > since { n += 1 } }
+            if n >= most { return false }
+            r.counts.push((counter.clone(), now))
+            true
+        }
+    }
+
+    fn save_login(l: signin.Login) fails { signin.Unavailable } {
+        std.sync.Shared.with_mutex(rows) { mut r =>
+            for m in mut r.logins {
+                if (!l.account.is_empty() && m.login.account == l.account) || m.login.selector == l.selector { m.login.code = "" }
+            }
+            r.logins.push(signin.MemLogin { login: l.clone(), tries: 0 })
+        }
+    }
+
+    fn use_link(link: str, now: i64) -> Option<signin.Entry> fails { signin.Unavailable } {
+        std.sync.Shared.with_mutex(rows) { mut r =>
+            for i in 0..r.logins.len() {
+                if std.crypto.ct_eq(std.bytes.of_str(r.logins[i].login.link), std.bytes.of_str(link)) {
+                    let m = r.logins.remove(i) catch { NotFound { .. } => return .None }
+                    if m.login.expires <= now { return .None }
+                    return .Some(signin.Entry { account: m.login.account.clone(), next: m.login.next.clone() })
+                }
+            }
+            .None
+        }
+    }
+
+    fn use_code(selector: str, code: str, tries: u64, now: i64) -> signin.Tried fails { signin.Unavailable } {
+        std.sync.Shared.with_mutex(rows) { mut r =>
+            let waiting = false
+            let counted = false
+            for m in mut r.logins {
+                if m.login.selector == selector && !m.login.code.is_empty() && m.login.expires > now {
+                    waiting = true
+                    if m.tries < tries {
+                        m.tries += 1
+                        counted = true
+                    }
+                }
+            }
+            if !waiting { return signin.Tried.Nothing }
+            if !counted { return signin.Tried.Spent }
+            for i in 0..r.logins.len() {
+                let l = r.logins[i].login.clone()
+                if l.selector == selector && !l.code.is_empty() && l.expires > now && std.crypto.ct_eq(std.bytes.of_str(l.code), std.bytes.of_str(code)) {
+                    let _ = r.logins.remove(i) catch { NotFound { .. } => return signin.Tried.Wrong }
+                    return signin.Tried.Used(signin.Entry { account: l.account.clone(), next: l.next.clone() })
+                }
+            }
+            signin.Tried.Wrong
+        }
+    }
+
+    fn start_session(hash: str, account: str, now: i64, expires: i64) fails { signin.Unavailable } {
+        std.sync.Shared.with_mutex(rows) { mut r => r.sessions.push(signin.MemSession { hash: hash.clone(), account: account.clone(), expires, renewed: now }) }
+    }
+
+    fn session(hash: str, now: i64) -> Option<signin.Kept> fails { signin.Unavailable } {
+        std.sync.Shared.with_mutex(rows) { mut r =>
+            for s in r.sessions {
+                if std.crypto.ct_eq(std.bytes.of_str(s.hash), std.bytes.of_str(hash)) && s.expires > now {
+                    return .Some(signin.Kept { account: s.account.clone(), expires: s.expires, renewed: s.renewed })
+                }
+            }
+            .None
+        }
+    }
+
+    fn renew(hash: str, new_hash: str, now: i64, expires: i64) fails { signin.Unavailable } {
+        std.sync.Shared.with_mutex(rows) { mut r =>
+            for s in mut r.sessions {
+                if s.hash == hash {
+                    s.hash = new_hash.clone()
+                    s.expires = expires
+                    s.renewed = now
+                }
+            }
+        }
+    }
+
+    fn end_session(hash: str) fails { signin.Unavailable } {
+        std.sync.Shared.with_mutex(rows) { mut r =>
+            let kept: Vec<signin.MemSession> = []
+            for s in r.sessions { if s.hash != hash { kept.push(s.clone()) } }
+            r.sessions = kept
+        }
+    }
+
+    fn end_sessions(account: str) fails { signin.Unavailable } {
+        std.sync.Shared.with_mutex(rows) { mut r =>
+            let kept: Vec<signin.MemSession> = []
+            for s in r.sessions { if s.account != account { kept.push(s.clone()) } }
+            r.sessions = kept
+            let logins: Vec<signin.MemLogin> = []
+            for l in r.logins { if l.login.account != account { logins.push(l.clone()) } }
+            r.logins = logins
+        }
+    }
+
+    fn tidy(now: i64, counted_before: i64) fails { signin.Unavailable } {
+        std.sync.Shared.with_mutex(rows) { mut r =>
+            let sessions: Vec<signin.MemSession> = []
+            for s in r.sessions { if s.expires > now { sessions.push(s.clone()) } }
+            r.sessions = sessions
+            let logins: Vec<signin.MemLogin> = []
+            for l in r.logins { if l.login.expires > now { logins.push(l.clone()) } }
+            r.logins = logins
+            let counts: Vec<(str, i64)> = []
+            for (c, at) in r.counts { if at >= counted_before { counts.push((c.clone(), at)) } }
+            r.counts = counts
+        }
+    }
+}

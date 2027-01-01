@@ -1,0 +1,146 @@
+/// The pages: what the library writes in them, and the app's layout around it (`signin.Look`).
+namespace signin
+
+/// One page: its title, a problem to show above the content when there is one, and the content,
+/// which the library writes.
+pub struct signin.Page {
+    pub app_name: str
+    pub title: str
+    pub problem: Option<str>
+    pub content: html.Html
+}
+
+/// How the app's pages look: it puts a page's content in the app's layout (title, stylesheet,
+/// navigation), as a whole document. Forms in the content post to the library's routes.
+pub service signin.Look default signin.Look.Plain {
+    fn page(p: signin.Page) -> html.Html
+}
+
+/// A plain page, with no stylesheet or script.
+pub layer signin.Look.Plain: signin.Look {
+    fn page(p: signin.Page) -> html.Html {
+        whatwg.render_page(signin.PlainPage { app_name: p.app_name.clone(), title: p.title.clone(), problem: p.problem.clone(), content: p.content.clone() })
+    }
+}
+
+@derive(whatwg.Document)
+@whatwg.Document(src: """
+    <!doctype html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{title}} · {{app_name}}</title>
+    </head>
+    <body>
+    <main>
+    <h1>{{title}}</h1>
+    {{#if problem as p}}<p role="alert">{{p}}</p>{{/if}}
+    {{content}}
+    </main>
+    </body>
+    </html>
+    """)
+pub struct signin.PlainPage {
+    app_name: str
+    title: str
+    problem: Option<str>
+    content: html.Html
+}
+
+/// The first step: an address.
+@derive(whatwg.Template)
+@whatwg.Template(src: """
+    <form method="post" action="{{action}}">
+    <input type="hidden" name="next" value="{{next}}">
+    <label for="signin-address">Email</label>
+    <input type="email" id="signin-address" name="address" autocomplete="email" maxlength="254" required>
+    <button type="submit">Email me a link and a code</button>
+    </form>
+    <p>You get a mail with a link and a code, if this address may sign in to {{app_name}}. Signing in needs cookies for this site.</p>
+    """)
+pub struct signin.AskForm {
+    action: html.Url
+    next: str
+    app_name: str
+}
+
+/// The second step: the code, or the link.
+@derive(whatwg.Template)
+@whatwg.Template(src: """
+    <p>If {{address}} may sign in here, a mail is on its way with a link and a code. Open the link in any browser, or type the code here. Either works once, for {{minutes}} minutes.</p>
+    <form method="post" action="{{action}}">
+    <label for="signin-code">Code</label>
+    <input id="signin-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="12" required>
+    <button type="submit">Sign in</button>
+    </form>
+    <form method="post" action="{{again}}">
+    <input type="hidden" name="address" value="{{address}}">
+    <input type="hidden" name="next" value="{{next}}">
+    <button type="submit">Send another mail</button>
+    </form>
+    <p><a href="{{start}}">Use another address</a></p>
+    """)
+pub struct signin.CodeForm {
+    address: str
+    minutes: u64
+    action: html.Url
+    again: html.Url
+    start: html.Url
+    next: str
+}
+
+/// The second step when the address wasn't kept between steps, where the code works in any
+/// browser: the address again, and the code.
+@derive(whatwg.Template)
+@whatwg.Template(src: """
+    <p>If your address may sign in here, a mail is on its way with a link and a code. Open the link in any browser, or type your address and the code here.</p>
+    <form method="post" action="{{action}}">
+    <label for="signin-address">Email</label>
+    <input type="email" id="signin-address" name="address" autocomplete="email" maxlength="254" required>
+    <label for="signin-code">Code</label>
+    <input id="signin-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="12" required>
+    <button type="submit">Sign in</button>
+    </form>
+    <p><a href="{{start}}">Start again</a></p>
+    """)
+pub struct signin.AddressCodeForm {
+    action: html.Url
+    start: html.Url
+}
+
+/// The second step in a browser that doesn't keep this site's cookies: only the link works.
+@derive(whatwg.Template)
+@whatwg.Template(src: """
+    <p>If your address may sign in here, a mail is on its way with a link and a code. Your browser didn't keep this site's cookie, so the code can't work in it: open the link in the mail instead. To stay signed in, allow cookies for this site.</p>
+    <p><a href="{{start}}">Start again</a></p>
+    """)
+pub struct signin.NoCookies {
+    start: html.Url
+}
+
+/// A link's page. It signs in only once its button is pressed, so that a mail program that
+/// opens links to check them doesn't use it up.
+@derive(whatwg.Template)
+@whatwg.Template(src: """
+    <form method="post" action="{{action}}">
+    <input type="hidden" name="token" value="{{token}}">
+    <button type="submit">Sign in to {{app_name}}</button>
+    </form>
+    """)
+pub struct signin.ConfirmForm {
+    action: html.Url
+    token: str
+    app_name: str
+}
+
+/// A sentence, and where to go from it.
+@derive(whatwg.Template)
+@whatwg.Template(src: """
+    <p>{{text}}</p>
+    <p><a href="{{start}}">Start again</a></p>
+    """)
+pub struct signin.Said {
+    text: str
+    start: html.Url
+}

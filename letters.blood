@@ -1,0 +1,70 @@
+/// The sign-in mail: what it says, and how an app changes that (`signin.Letters`).
+namespace signin
+
+/// What a sign-in mail has to say.
+pub struct signin.Letter {
+    pub to: str
+    /// The name the directory gave, or empty.
+    pub name: str
+    pub app_name: str
+    /// 6 digits.
+    pub code: str
+    /// The link, which works in any browser.
+    pub link: html.Url
+    /// How long the link and the code work.
+    pub minutes: u64
+    /// Where the code works.
+    pub scope: signin.CodeScope
+}
+
+/// Writes the sign-in mail. Whatever a layer answers, the library sends it to `Letter.to` with
+/// `kind` `"sign-in"`, so that the log never has more of it than that. Keep the code out of the
+/// subject, where a locked screen shows it, and write no other number near the code.
+pub service signin.Letters default signin.Letters.Plain {
+    fn letter(l: signin.Letter) -> smtp.Message
+}
+
+/// The library's own wording, in text and in HTML.
+pub layer signin.Letters.Plain: signin.Letters {
+    fn letter(l: signin.Letter) -> smtp.Message {
+        let hello = if l.name.is_empty() { "Hello," } else { "Hello ${l.name}," }
+        let where_code = match l.scope {
+            .ThisBrowser => "Type it on the page where you asked to sign in.",
+            .AnyBrowser => "Type it on the page where you asked to sign in, in any browser.",
+        }
+        let text = "$hello\n\nYour code to sign in to ${l.app_name} is ${l.code}\n\n$where_code It works once, for ${l.minutes} minutes.\n\nOr sign in on any device with this link:\n${l.link.as_str()}\n\nIf you didn't ask to sign in, ignore this mail.\n"
+        let page = signin.LetterPage { hello, app_name: l.app_name.clone(), code: l.code.clone(), where_code, minutes: l.minutes, link: l.link.clone() }
+        smtp.Message {
+            to: l.to.clone(),
+            subject: "Your code to sign in to ${l.app_name}",
+            text,
+            html: .Some(whatwg.render_page(page)),
+            kind: "sign-in",
+        }
+    }
+}
+
+/// The mail as HTML. Mail programs drop a `<style>`, so its styles are on its elements.
+@derive(whatwg.Document)
+@whatwg.Document(inline_styles: true, src: """
+    <!doctype html>
+    <html lang="en">
+    <head><meta charset="utf-8"><title>Your code to sign in to {{app_name}}</title></head>
+    <body style="margin:0;padding:24px;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:1.5;color:#1b2024;background:#ffffff">
+    <p style="margin:0 0 20px">{{hello}}</p>
+    <p style="margin:0 0 8px">Your code to sign in to {{app_name}} is</p>
+    <p style="margin:0 0 20px;font-size:32px;font-weight:bold;letter-spacing:6px">{{code}}</p>
+    <p style="margin:0 0 20px">{{where_code}} It works once, for {{minutes}} minutes.</p>
+    <p style="margin:0 0 20px">Or <a href="{{link}}">sign in on any device with this link</a>.</p>
+    <p style="margin:0;color:#5a646c;font-size:14px">If you didn't ask to sign in, ignore this mail.</p>
+    </body>
+    </html>
+    """)
+pub struct signin.LetterPage {
+    hello: str
+    app_name: str
+    code: str
+    where_code: str
+    minutes: u64
+    link: html.Url
+}

@@ -1,0 +1,115 @@
+/// The README's examples, as tests.
+namespace readme
+
+@derive(sql.Row)
+priv struct readme.Person {
+    id: str
+    name: str
+}
+
+/// The README's directory: the app's own `people` table.
+pub layer readme.People: signin.Directory needs { sql.Db } {
+    fn find(address: str) -> Option<signin.Account> fails { signin.Unavailable } {
+        let p = sql"SELECT id, name FROM people WHERE email = $address AND NOT disabled".query_opt<readme.Person>() catch { e => fail signin.Unavailable { why: "${e}" } }
+        p.map { move p => signin.Account { id: p.id, name: p.name } }
+    }
+
+    fn allows(id: str) -> bool fails { signin.Unavailable } {
+        let n = sql"SELECT count(*) FROM people WHERE id = $id AND NOT disabled".scalar<i64>() catch { e => fail signin.Unavailable { why: "${e}" } }
+        n == 1
+    }
+}
+
+/// The README's settings.
+priv fn readme.site() -> signin.Site needs { std.sys.Env } fails { signin.BadConfig } {
+    signin.Site.from(signin.Config {
+        public_url: "https://example.com",
+        key: std.Redacted.new(""),
+        app_name: "Example",
+        first_route: 100,
+    }.with_env_keys())?
+}
+
+test "readme: the settings" {
+    let env = std.sys.EnvMap.from([("SIGNIN_KEY", "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0")])?
+    let site = provide { std.sys.Env.Fixed(env) } { readme.site()? }
+    assert site.secure() && site.config().code_scope == .ThisBrowser
+    // Without a key, it doesn't start.
+    let none = provide { std.sys.Env.Empty } { try readme.site() }
+    assert none.err() is .Some(e) && e.setting == "key"
+}
+
+test "readme: plugging it in" {
+    let site = signin.Site.from(signin.Config { public_url: example.URL, key: std.Redacted.new("0f1e2d3c4b5a69788796a5b4c3d2e1f0"), app_name: "Example", first_route: 100 })?
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null, sql.sqlite.Memory, signin.Store.Sql, readme.People, signin.Look.Plain, signin.Letters.Plain, smtp.Outbox.Memory(1_000), smtp.Mailer.Memory(10), example.Server(site) } {
+        let _ = sql.migrate([sql.Migration { version: 1, name: "people", up: "CREATE TABLE people (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, disabled BOOLEAN NOT NULL DEFAULT FALSE)" }])?
+        let _ = signin.migrate()?
+        let _ = sql.exec("INSERT INTO people (id, email, name) VALUES ('p1', 'ann@example.com', 'Ann')", [])?
+        // What the README's server does, run once.
+        let b = example.browser("203.0.113.1")?
+        let _ = b.ask("ann@example.com")
+        assert smtp.send_waiting() == 1
+        let .Some(m) = smtp.Sent.take() else { assert false; return }
+        assert m.to == "ann@example.com" && m.kind == "sign-in" && m.text.starts_with("Hello Ann,")
+        let r = b.post("/signin/code", "code=${example.code_in(m)}")
+        assert example.location(r) == "/" && b.home().starts_with("Hello p1")
+        // Shut out: the next request is signed out.
+        let _ = sql.exec("UPDATE people SET disabled = TRUE WHERE id = 'p1'", [])?
+        assert !b.home().starts_with("Hello")
+        signin.end_sessions("p1")?
+        signin.tidy(site)?
+    }
+}
+
+/// The README's letter: the app's own wording, in text only.
+pub layer readme.Letters: signin.Letters {
+    fn letter(l: signin.Letter) -> smtp.Message {
+        smtp.Message {
+            to: l.to.clone(),
+            subject: "Sign in to ${l.app_name}",
+            text: "Your code is ${l.code}. Or open ${l.link.as_str()}\n",
+        }
+    }
+}
+
+/// The README's look: the app's own layout around the library's content.
+pub layer readme.Look: signin.Look {
+    fn page(p: signin.Page) -> html.Html {
+        whatwg.render_page(readme.Layout { title: p.title.clone(), problem: p.problem.clone(), content: p.content.clone() })
+    }
+}
+
+@derive(whatwg.Document)
+@whatwg.Document(src: """
+    <!doctype html>
+    <html lang="en">
+    <head><meta charset="utf-8"><title>{{title}}</title><link rel="stylesheet" href="/style.css"></head>
+    <body>
+    <nav><a href="/">Home</a></nav>
+    <main>
+    <h1>{{title}}</h1>
+    {{#if problem as p}}<p class="problem" role="alert">{{p}}</p>{{/if}}
+    {{content}}
+    </main>
+    </body>
+    </html>
+    """)
+pub struct readme.Layout {
+    title: str
+    problem: Option<str>
+    content: html.Html
+}
+
+test "readme: the wording and the look" {
+    let site = signin.Site.from(signin.Config { public_url: example.URL, key: std.Redacted.new("0f1e2d3c4b5a69788796a5b4c3d2e1f0"), app_name: "Example", first_route: 100 })?
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null, signin.Store.Memory, signin.Directory.List([("ann@example.com", "Ann")]), readme.Letters, readme.Look, smtp.Outbox.Memory(10), smtp.Mailer.Memory(10), example.Server(site) } {
+        let b = example.browser("203.0.113.1")?
+        let page = example.body_of(b.get("/signin?e=address"))
+        assert page.contains("<link rel=\"stylesheet\" href=\"/style.css\">") && page.contains("<p class=\"problem\" role=\"alert\">That isn&#39;t an email address.</p>")
+        let _ = b.ask("ann@example.com")
+        let _ = smtp.send_waiting()
+        let .Some(m) = smtp.Sent.take() else { assert false; return }
+        // Whatever the letter says, it goes to the address, as `sign-in`.
+        assert m.text.starts_with("Your code is ") && m.kind == "sign-in" && m.to == "ann@example.com"
+    }
+}

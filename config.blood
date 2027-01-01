@@ -1,0 +1,205 @@
+/// What an app tells the library, and the checked form of it that every other part takes.
+namespace signin
+
+/// Where the code in a sign-in mail works. The link works in any browser either way.
+@derive(Copy, Eq, Show)
+pub enum signin.CodeScope {
+    /// Only in the browser that asked for it, which a short-lived cookie tells apart. Someone who
+    /// reads the mail over the owner's shoulder can't use the code elsewhere. A browser that
+    /// blocks cookies can't use the code, and is told to use the link.
+    ThisBrowser
+    /// In any browser that knows the address and the code.
+    AnyBrowser
+}
+
+/// How often something may happen: at most `most` times in `window_ms`.
+@derive(Copy, Eq, Show)
+pub struct signin.Limit {
+    pub most: u64
+    pub window_ms: i64
+}
+
+/// The limits on asking for mail and on guessing codes. They're kept in the database, so a
+/// restart doesn't reset them.
+@derive(Copy, Eq, Show)
+pub struct signin.Limits {
+    /// Requests for mail from one client address (what the app passes as `client`).
+    pub client: signin.Limit = signin.Limit { most: 10, window_ms: 900_000 }
+    /// Requests for mail to one address, whether or not it's someone's.
+    pub address: signin.Limit = signin.Limit { most: 3, window_ms: 900_000 }
+    /// And in a day, as anyone may ask for someone else's address, which gets a mail each time.
+    pub address_day: signin.Limit = signin.Limit { most: 10, window_ms: 86_400_000 }
+    /// Codes typed against one mailed code, counted before the code is compared. Then only the
+    /// link in that mail works, or a new mail.
+    pub tries: u64 = 5
+}
+
+/// How long things last, in milliseconds.
+@derive(Copy, Eq, Show)
+pub struct signin.Lifetimes {
+    /// A link and a code, from the time they're mailed; also the cookie that carries the address
+    /// from the first step to the second.
+    pub login_ms: i64 = 900_000
+    /// A session since it was last renewed.
+    pub session_ms: i64 = 2_592_000_000
+    /// A session is renewed (a new expiry, and a new cookie) on the first request after it's
+    /// this old.
+    pub renew_after_ms: i64 = 86_400_000
+}
+
+/// An app's settings for signing in. `signin.Site.from` checks them.
+pub struct signin.Config {
+    /// The site's own address, scheme and host (and port), with no path and no `/` at its end:
+    /// `https://example.com`. Links in mail go there, only forms from there are taken, and the
+    /// cookies are `__Host-` and `Secure` when it's `https`. `http` is for development only.
+    pub public_url: str
+    /// The server's secret: every link, code, session and counter is stored as an HMAC-SHA256
+    /// of it, so the database alone signs nobody in and can't be searched for an address. At
+    /// least 32 bytes (`openssl rand -hex 32`). `signin.Config.with_env_keys` reads `SIGNIN_KEY`.
+    pub key: std.Redacted<str>
+    /// The key before `key`, while it's being replaced: links, codes and sessions made with it
+    /// still work, and a session moves to `key` when it's next renewed. Empty for none.
+    pub previous_key: std.Redacted<str> = std.Redacted.new("")
+    /// The app's name, for pages and mail.
+    pub app_name: str
+    /// The first of the app's route ids that are the library's: it takes `signin.ROUTE_COUNT`
+    /// of them, from this one up.
+    pub first_route: u32
+    /// Where the library's pages are: a path that starts with `/` and doesn't end with one.
+    pub prefix: str = "/signin"
+    /// Where a sign-in goes when it has no `next`, a same-site path.
+    pub home: str = "/"
+    /// Where the code works. `.ThisBrowser` by default: see `signin.CodeScope`.
+    pub code_scope: signin.CodeScope = .ThisBrowser
+    /// The session cookie's name, which is `__Host-<cookie>` over `https`. The library's other
+    /// cookies are named after it (`<cookie>-signin`, `<cookie>-check`).
+    pub cookie: str = "session"
+    /// The key of `<prefix>/dev?as=<address>&key=<dev_key>`, which signs in without mail, for
+    /// development. Empty (the default) turns the route off: it answers 404.
+    pub dev_key: std.Redacted<str> = std.Redacted.new("")
+    pub limits: signin.Limits = signin.Limits {}
+    pub lifetimes: signin.Lifetimes = signin.Lifetimes {}
+}
+
+/// `c` with `key` from `SIGNIN_KEY` and `previous_key` from `SIGNIN_PREVIOUS_KEY`, where they're
+/// set.
+pub fn signin.Config.with_env_keys(move c: signin.Config) -> signin.Config needs { std.sys.Env } {
+    let key = std.sys.Env.var("SIGNIN_KEY") ?? ""
+    let previous = std.sys.Env.var("SIGNIN_PREVIOUS_KEY") ?? ""
+    let out = c
+    if !key.is_empty() { out.key = std.Redacted.new(key) }
+    if !previous.is_empty() { out.previous_key = std.Redacted.new(previous) }
+    out
+}
+
+/// A setting that can't work, by its name, and why.
+@derive(Show)
+pub struct signin.BadConfig {
+    pub setting: str
+    pub why: str
+}
+
+/// The checked settings, which everything else takes.
+pub struct signin.Site {
+    priv config: signin.Config
+    priv secure: bool
+    /// `key` first, then `previous_key` when there is one.
+    priv keys: Vec<Vec<u8>>
+}
+
+/// The least a key may have.
+pub const signin.KEY_BYTES: u64 = 32
+
+/// Checks `c`.
+pub fn signin.Site.from(move c: signin.Config) -> signin.Site fails { signin.BadConfig } {
+    let url = c.public_url.clone()
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { fail signin.BadConfig { setting: "public_url", why: "it isn't http or https" } }
+    let rest = url[(if secure { 8 } else { 7 })..].clone()
+    if rest.is_empty() || rest.contains("/") || rest.contains("?") || rest.contains("#") || rest.contains("@") || rest.contains("\\") || !signin.is_printable(rest) {
+        fail signin.BadConfig { setting: "public_url", why: "it should be a scheme and a host, with no path" }
+    }
+    if !signin.is_path(c.prefix) || c.prefix == "/" || c.prefix.ends_with("/") { fail signin.BadConfig { setting: "prefix", why: "it should be a path that doesn't end with /" } }
+    if !signin.is_path(c.home) { fail signin.BadConfig { setting: "home", why: "it should be a same-site path" } }
+    if !signin.is_cookie_name(c.cookie) { fail signin.BadConfig { setting: "cookie", why: "it should be letters, digits, - and _" } }
+    if c.limits.client.most == 0 || c.limits.address.most == 0 || c.limits.address_day.most == 0 || c.limits.tries == 0 {
+        fail signin.BadConfig { setting: "limits", why: "a limit of 0 lets nobody sign in" }
+    }
+    let t = c.lifetimes
+    if t.login_ms <= 0 || t.session_ms <= 0 || t.renew_after_ms <= 0 || t.renew_after_ms >= t.session_ms {
+        fail signin.BadConfig { setting: "lifetimes", why: "they should be positive, and renewal sooner than the end" }
+    }
+    let key = c.key.expose()
+    if key.len() < signin.KEY_BYTES { fail signin.BadConfig { setting: "key", why: "it should have at least ${signin.KEY_BYTES} bytes" } }
+    let keys: Vec<Vec<u8>> = [std.bytes.of_str(key)]
+    let previous = c.previous_key.expose()
+    if !previous.is_empty() {
+        if previous.len() < signin.KEY_BYTES { fail signin.BadConfig { setting: "previous_key", why: "it should have at least ${signin.KEY_BYTES} bytes" } }
+        keys.push(std.bytes.of_str(previous))
+    }
+    let dev = c.dev_key.expose()
+    if !dev.is_empty() && dev.len() < 16 { fail signin.BadConfig { setting: "dev_key", why: "it should have at least 16 bytes" } }
+    signin.Site { config: c, secure, keys }
+}
+
+pub fn signin.Site.config(s: signin.Site) -> view signin.Config from { s } { s.config }
+
+/// Whether the cookies are `__Host-` and `Secure`: `public_url` is `https`.
+pub fn signin.Site.secure(s: signin.Site) -> bool { s.secure }
+
+/// A path that starts with one `/`, as the library's settings are.
+priv fn signin.is_path(p: str) -> bool { signin.same_site_path(p) }
+
+priv fn signin.is_printable(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b >= 127 { return false }
+    }
+    true
+}
+
+priv fn signin.is_cookie_name(n: str) -> bool {
+    if n.is_empty() || n.len() > 64 { return false }
+    for i in 0..n.len() {
+        let b = n.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether `next` may be gone to after signing in: a path on this site. It starts with one `/`
+/// (never `//`, which a browser reads as another host), and has no backslash (which browsers
+/// read as `/`), no control character or space (CR and LF would split a header), and no scheme.
+pub fn signin.same_site_path(next: str) -> bool {
+    if next.is_empty() || next.len() > 2_000 || next.byte(0) != '/' { return false }
+    if next.len() > 1 && next.byte(1) == '/' { return false }
+    for i in 0..next.len() {
+        let b = next.byte(i)
+        if b <= ' ' || b >= 127 || b == '\\' { return false }
+    }
+    // It starts with `/`, so it can't start with a scheme.
+    true
+}
+
+/// Where to go after signing in: `next` when it's a same-site path, else the configured home.
+pub fn signin.Site.next_or_home(s: signin.Site, next: str) -> str {
+    if signin.same_site_path(next) { next.clone() } else { s.config.home.clone() }
+}
+
+/// Whether a request that changes something came from this site's own pages. `Origin` is
+/// compared with `public_url` when the browser sends it (every browser does with a `POST`),
+/// else `Sec-Fetch-Site` must be `same-origin`. A request with neither is refused: a program
+/// that isn't a browser sends none, and has no business posting these forms. Use it for the
+/// app's own forms too.
+pub fn signin.same_origin(s: signin.Site, req: http.Request) -> bool {
+    signin.same_origin_of(s.config.public_url, req.header("origin"), req.header("sec-fetch-site"))
+}
+
+/// `signin.same_origin` on the header values themselves.
+pub fn signin.same_origin_of(public_url: str, origin: Option<str>, fetch_site: Option<str>) -> bool {
+    match origin {
+        .Some(o) => o == public_url,
+        .None => if fetch_site is .Some(f) { f == "same-origin" } else { false },
+    }
+}

@@ -1,0 +1,464 @@
+/// The whole flow through `example.Server`, an `http.App`, with mail in `smtp.Mailer.Memory`:
+/// each rule of the library, as a browser meets it.
+namespace example
+
+/// Starts the test clock at a time like now.
+priv fn example.start_clock() needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(1_800_000_000_000)) }
+
+priv fn example.minutes(n: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(n * 60_000)) }
+
+test "flow: a link signs in, once, and only by its button" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        assert example.location(b.get("/")) == "/signin?next=%2F"
+        let asked = b.ask(" Ann@Example.com ")
+        assert asked.status == 303 && example.location(asked) == "/signin/code"
+        let .Some(m) = example.mail() else { assert false; return }
+        assert m.to == "ann@example.com" && m.kind == "sign-in" && m.html.is_some()
+        let code = example.code_in(m)
+        assert code.len() == 6 && signin.code_digits(code) == code
+        // No code in the subject, where a locked screen shows it, and no other digits in the link.
+        assert !m.subject.contains(code) && m.text.contains("Hello Ann,")
+        let link = example.link_in(m)
+        assert signin.code_digits(link).is_empty()
+
+        // Opening the link, as a mail scanner does, signs nobody in and doesn't use it up.
+        let other = example.browser("198.51.100.7")?
+        let page = other.get(link)
+        assert page.status == 200 && example.set_cookie(page, "__Host-session") is .None
+        assert example.body_of(page).contains("<button type=\"submit\">Sign in to Example</button>")
+        assert other.get(link).status == 200
+        // Its button does, in any browser.
+        let entered = other.post("/signin/link", "token=${link["/signin/link/".len()..]}")
+        assert entered.status == 303 && example.location(entered) == "/"
+        assert other.home().starts_with("Hello ann@example.com")
+        // Once.
+        let again = example.browser("198.51.100.8")?
+        let used = again.use_link(link)
+        assert example.location(used) == "/signin?e=link" && !again.home().starts_with("Hello")
+        // Nor does the code of that mail work now.
+        let typed = b.post("/signin/code", "code=$code")
+        assert example.location(typed) == "/signin/code?e=expired"
+        // Not a link at all.
+        assert b.get("/signin/link/abc").status == 404
+    }
+}
+
+test "flow: a link works for 15 minutes" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        let _ = b.ask("ann@example.com")
+        let .Some(m) = example.mail() else { assert false; return }
+        example.minutes(15)
+        assert example.location(b.use_link(example.link_in(m))) == "/signin?e=link"
+        let typed = b.post("/signin/code", "code=${example.code_in(m)}")
+        assert typed.status == 303 && example.location(typed).starts_with("/signin")
+    }
+}
+
+test "flow: with ThisBrowser, the code works only in the browser that asked" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let asker = example.browser("203.0.113.1")?
+        let _ = asker.ask("ann@example.com")
+        let .Some(m) = example.mail() else { assert false; return }
+        let code = example.code_in(m)
+        // The code page, after the redirect, says where the mail went.
+        let page = asker.get("/signin/code")
+        assert page.status == 200 && example.body_of(page).contains("If ann@example.com may sign in here")
+
+        // Another browser, with no cookie of the sign-in, is told about cookies.
+        let thief = example.browser("198.51.100.7")?
+        assert example.location(thief.post("/signin/code", "code=$code")) == "/signin/code?e=cookies"
+        // Nor with a sign-in of its own for the same address.
+        let _ = thief.ask("ann@example.com")
+        let .Some(m2) = example.mail() else { assert false; return }
+        assert example.location(thief.post("/signin/code", "code=$code")) == "/signin/code?e=wrong"
+        // Only the latest code works: the first browser's is gone, though its link still works.
+        assert example.location(asker.post("/signin/code", "code=$code")) == "/signin/code?e=expired"
+        let own = thief.post("/signin/code", "code=${example.code_in(m2)}")
+        assert example.location(own) == "/" && thief.home().starts_with("Hello ann@example.com")
+        assert example.location(asker.use_link(example.link_in(m))) == "/"
+        // A reload of the code page never sends the code again: each POST redirected.
+        assert own.status == 303
+    }
+}
+
+test "flow: with AnyBrowser, the code works in any browser that knows the address" {
+    let site = signin.Site.from(example.config(.AnyBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let asker = example.browser("203.0.113.1")?
+        let _ = asker.ask("ann@example.com")
+        let .Some(m) = example.mail() else { assert false; return }
+        assert m.text.contains("in any browser")
+        let phone = example.browser("198.51.100.7")?
+        assert example.location(phone.post("/signin/code", "code=${example.code_in(m)}")) == "/signin/code?e=cookies"
+        let page = phone.get("/signin/code?e=cookies")
+        assert example.body_of(page).contains("name=\"address\"")
+        let r = phone.post("/signin/code", "address=ann%40example.com&code=${example.code_in(m)}")
+        assert example.location(r) == "/" && phone.home().starts_with("Hello ann@example.com")
+    }
+}
+
+test "flow: the same answer for an address that's nobody's" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let known = example.browser("203.0.113.1")?
+        let stranger = example.browser("203.0.113.2")?
+        let a = known.ask("ann@example.com")
+        let b = stranger.ask("eve@example.com")
+        assert a.status == b.status && example.location(a) == example.location(b)
+        // The same cookies, but for their random values and the address they carry.
+        let names_a: Vec<str> = [c.split("=")[0].clone() for c in example.set_cookies(a)]
+        let names_b: Vec<str> = [c.split("=")[0].clone() for c in example.set_cookies(b)]
+        assert names_a == names_b && names_a == ["__Host-session-signin"]
+        let attrs_a: Vec<str> = [c[c.find(";") ?? 0..].clone() for c in example.set_cookies(a)]
+        let attrs_b: Vec<str> = [c[c.find(";") ?? 0..].clone() for c in example.set_cookies(b)]
+        assert attrs_a == attrs_b
+        // The same page after it, but for the address.
+        let page_a = example.body_of(known.get("/signin/code"))
+        let page_b = example.body_of(stranger.get("/signin/code"))
+        assert page_a.replace("ann@", "eve@") == page_b
+        // The same answer to a code, right or wrong.
+        assert example.location(known.post("/signin/code", "code=000000")) == example.location(stranger.post("/signin/code", "code=000000"))
+        // One mail, to the address that's someone's.
+        let .Some(m) = example.mail() else { assert false; return }
+        assert m.to == "ann@example.com" && example.mail() is .None
+        // The limits are the same for both: they count before anyone is looked up.
+        for _ in 0..2 {
+            let _ = known.post("/signin", "address=ann%40example.com")
+            let _ = stranger.post("/signin", "address=eve%40example.com")
+        }
+        let over_a = known.post("/signin", "address=ann%40example.com")
+        let over_b = stranger.post("/signin", "address=eve%40example.com")
+        assert example.location(over_a) == "/signin?e=slow" && example.location(over_b) == "/signin?e=slow"
+    }
+}
+
+test "flow: limits on asking, by client and by address" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(100), smtp.Mailer.Memory(100), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        // 10 requests from one client in 15 minutes, whatever the addresses.
+        let flood = example.browser("203.0.113.9")?
+        for i in 0..10 { assert example.location(flood.ask("x$i@example.com")) == "/signin/code" }
+        assert example.location(flood.ask("y@example.com")) == "/signin?e=slow"
+        // Other clients aren't held up.
+        assert example.location(example.ask_from("203.0.113.10", "y@example.com")?) == "/signin/code"
+        example.minutes(15)
+        assert example.location(flood.ask("z@example.com")) == "/signin/code"
+
+        // 3 mails to one address in 15 minutes, from any clients, and 10 in a day.
+        let sent: u64 = 0
+        for i in 0..4 {
+            let r = example.ask_from("198.51.100.$i", "bob@example.com")?
+            if example.location(r) == "/signin/code" { sent += 1 } else { assert example.location(r) == "/signin?e=slow" }
+        }
+        assert sent == 3
+        for _ in 0..3 {
+            example.minutes(15)
+            for i in 0..3 { let _ = example.ask_from("192.0.2.$i", "bob@example.com")? }
+        }
+        example.minutes(15)
+        // 3 + 3 + 3 + 1 of the last round: the 10 of the day.
+        assert example.location(example.ask_from("192.0.2.200", "bob@example.com")?) == "/signin?e=slow"
+        // The page says so.
+        let page = flood.get("/signin?e=slow")
+        assert page.status == 400 && example.body_of(page).contains("too many requests")
+    }
+}
+
+test "flow: 5 tries of a code, which never lock out the link or the account" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        let _ = b.ask("ann@example.com")
+        let .Some(m) = example.mail() else { assert false; return }
+        let code = example.code_in(m)
+        let wrong = if code == "000000" { "111111" } else { "000000" }
+        for _ in 0..5 { assert example.location(b.post("/signin/code", "code=$wrong")) == "/signin/code?e=wrong" }
+        // Then even the right one doesn't work.
+        assert example.location(b.post("/signin/code", "code=$code")) == "/signin/code?e=spent"
+        let page = b.get("/signin/code?e=spent")
+        assert example.body_of(page).contains("Open the link in the mail instead")
+        // The link does, and so does a new mail's code.
+        assert example.location(example.link_from("203.0.113.2", example.link_in(m))?) == "/"
+        assert b.sign_in("ann@example.com")
+        // Typing a code when none waits counts against nothing.
+        let idle = example.browser("203.0.113.3")?
+        for _ in 0..20 { let _ = idle.post("/signin/code", "code=123456") }
+        assert idle.sign_in("ann@example.com")
+    }
+}
+
+test "flow: next goes only to a path on this site" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        let form = b.get("/signin?next=%2Fnotes%3Fday%3D1")
+        assert example.body_of(form).contains("name=\"next\" value=\"/notes?day=1\"")
+        let _ = b.post("/signin", "address=ann%40example.com&next=%2Fnotes%3Fday%3D1")
+        let .Some(m) = example.mail() else { assert false; return }
+        let r = b.post("/signin/code", "code=${example.code_in(m)}")
+        assert example.location(r) == "/notes?day=1"
+        // The link goes there too, from any browser.
+        let c = example.browser("203.0.113.2")?
+        let _ = c.post("/signin", "address=bob%40example.com&next=%2Fnotes")
+        let .Some(m2) = example.mail() else { assert false; return }
+        assert example.location(example.link_from("203.0.113.3", example.link_in(m2))?) == "/notes"
+        // Signed in already, the form goes on.
+        assert example.location(b.get("/signin?next=%2Fnotes")) == "/notes"
+        for bad in ["%2F%2Fevil.example", "%2F%5Cevil.example", "https%3A%2F%2Fevil.example", "%2Fa%0D%0ASet-Cookie%3A%20x%3Dy", "javascript%3Aalert(1)"] {
+            let d = example.browser("203.0.113.4")?
+            let _ = d.get("/signin")
+            let _ = d.post("/signin", "address=bob%40example.com&next=$bad")
+            let .Some(m3) = example.mail() else { assert false; return }
+            assert example.location(d.post("/signin/code", "code=${example.code_in(m3)}")) == "/"
+            example.minutes(15)
+        }
+    }
+}
+
+test "flow: a POST from elsewhere, or from nowhere, is refused" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let form = "Content-Type: application/x-www-form-urlencoded\r\n"
+        for path in ["/signin", "/signin/code", "/signin/link", "/signin/out"] {
+            assert http.call(.Post, path, form, "address=ann%40example.com").status == 403
+            assert http.call(.Post, path, "${form}Origin: https://evil.example\r\nSec-Fetch-Site: same-origin\r\n", "address=ann%40example.com").status == 403
+            assert http.call(.Post, path, "${form}Origin: null\r\n", "address=ann%40example.com").status == 403
+            assert http.call(.Post, path, "${form}Sec-Fetch-Site: cross-site\r\n", "address=ann%40example.com").status == 403
+        }
+        assert example.mail() is .None
+        // Without `Origin`, `Sec-Fetch-Site: same-origin` will do.
+        assert http.call(.Post, "/signin", "${form}Sec-Fetch-Site: same-origin\r\n", "address=ann%40example.com").status == 303
+        assert example.mail() is .Some(_)
+        // The app's own forms use the same check.
+        let b = example.browser("203.0.113.1")?
+        assert b.sign_in("bob@example.com")
+        assert b.post("/note", "").status == 200
+        assert http.call(.Post, "/note", "Cookie: ${b.cookie()}\r\nOrigin: https://evil.example\r\n", "").status == 403
+    }
+}
+
+test "flow: the cookies" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        let form = b.get("/signin")
+        assert example.set_cookie(form, "__Host-session-check") == .Some("__Host-session-check=1; Path=/; Max-Age=86400; SameSite=Lax; Secure; HttpOnly")
+        let asked = b.post("/signin", "address=ann%40example.com")
+        let .Some(pending) = example.set_cookie(asked, "__Host-session-signin") else { assert false; return }
+        assert pending.ends_with("; Path=/; Max-Age=900; SameSite=Lax; Secure; HttpOnly")
+        let .Some(m) = example.mail() else { assert false; return }
+        let r = b.post("/signin/code", "code=${example.code_in(m)}")
+        let .Some(session) = example.set_cookie(r, "__Host-session") else { assert false; return }
+        assert session.ends_with("; Path=/; Max-Age=2592000; SameSite=Lax; Secure; HttpOnly") && !session.contains("Domain")
+        // The step's cookie goes.
+        assert example.set_cookie(r, "__Host-session-signin") == .Some("__Host-session-signin=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly")
+        // Over https, only the `__Host-` name is read: a plain `session`, which a subdomain or
+        // plain http could set, signs nobody in.
+        let token = session["__Host-session=".len()..(session.find(";") ?? 0)].clone()
+        assert example.body_of(http.call(.Get, "/", "Cookie: session=$token\r\n")).is_empty()
+        assert example.body_of(http.call(.Get, "/", "Cookie: __Host-session=$token\r\n")).starts_with("Hello")
+        // Cookies off: the code can't work in this browser, so it's told to use the link.
+        let off = example.browser("203.0.113.2")?
+        off.keeps = false
+        let _ = off.get("/signin")
+        let r2 = off.post("/signin", "address=bob%40example.com")
+        assert example.location(r2) == "/signin/code?e=cookies"
+        let page = off.get("/signin/code?e=cookies")
+        assert example.body_of(page).contains("open the link in the mail instead")
+        let .Some(m2) = example.mail() else { assert false; return }
+        assert m2.to == "bob@example.com"
+    }
+}
+
+test "flow: over http, the plain names, not Secure" {
+    let site = signin.Site.from(signin.Config { public_url: "http://localhost:8080", ..example.config(.ThisBrowser) })?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let form = "Origin: http://localhost:8080\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+        let asked = http.call(.Post, "/signin", form, "address=ann%40example.com")
+        let .Some(pending) = example.set_cookie(asked, "session-signin") else { assert false; return }
+        assert !pending.contains("Secure")
+        let .Some(m) = example.mail() else { assert false; return }
+        assert m.text.contains("http://localhost:8080/signin/link/")
+        let r = http.call(.Post, "/signin/code", "${form}Cookie: ${pending[..(pending.find(";") ?? 0)]}\r\n", "code=${example.code_in(m)}")
+        let .Some(session) = example.set_cookie(r, "session") else { assert false; return }
+        let token = session["session=".len()..(session.find(";") ?? 0)].clone()
+        assert example.body_of(http.call(.Get, "/", "Cookie: session=$token\r\n")).starts_with("Hello")
+        assert example.body_of(http.call(.Get, "/", "Cookie: __Host-session=$token\r\n")).is_empty()
+    }
+}
+
+test "flow: sessions last 30 days, and renew after a day" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        assert b.sign_in("ann@example.com")
+        example.minutes(60)
+        let early = b.get("/")
+        assert example.body_of(early).starts_with("Hello") && example.set_cookie(early, "__Host-session") is .None
+        example.minutes(24 * 60)
+        let renewed = b.get("/")
+        let .Some(c) = example.set_cookie(renewed, "__Host-session") else { assert false; return }
+        assert c.contains("Max-Age=2592000") && example.body_of(renewed).starts_with("Hello")
+        // 30 days from the renewal, not from the sign-in.
+        example.minutes(29 * 24 * 60)
+        assert b.home().starts_with("Hello")
+        // A session that isn't used for 30 days ends.
+        let idle = example.browser("203.0.113.2")?
+        assert idle.sign_in("bob@example.com")
+        let token = idle.cookie()
+        example.minutes(30 * 24 * 60)
+        assert example.body_of(http.call(.Get, "/", "Cookie: $token\r\n")).is_empty()
+    }
+}
+
+test "flow: signing out is a POST, and end_sessions signs out everywhere" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        assert b.sign_in("ann@example.com")
+        let kept = b.cookie()
+        assert http.call(.Get, "/signin/out", "Cookie: $kept\r\n").status != 303
+        assert b.home().starts_with("Hello")
+        let out = b.post("/signin/out", "")
+        assert out.status == 303 && example.set_cookie(out, "__Host-session") == .Some("__Host-session=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly")
+        // The old cookie no longer works either.
+        assert example.body_of(http.call(.Get, "/", "Cookie: $kept\r\n")).is_empty()
+
+        let phone = example.browser("203.0.113.2")?
+        let laptop = example.browser("203.0.113.3")?
+        let other = example.browser("203.0.113.4")?
+        assert phone.sign_in("ann@example.com") && laptop.sign_in("ann@example.com") && other.sign_in("bob@example.com")
+        signin.end_sessions("ann@example.com")?
+        assert !phone.home().starts_with("Hello") && !laptop.home().starts_with("Hello")
+        assert other.home().starts_with("Hello bob@example.com")
+    }
+}
+
+test "flow: the directory is asked on every lookup" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain } {
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        provide { signin.Directory.List(example.people()), example.Server(site) } { assert b.sign_in("ann@example.com") }
+        // Ann is taken off the list: her session stops working at once.
+        provide { signin.Directory.List([("bob@example.com", "")]), example.Server(site) } { assert !b.home().starts_with("Hello") }
+    }
+}
+
+test "flow: the dev route, only with its key" {
+    let closed = signin.Site.from(signin.Config { dev_key: std.Redacted.new(""), ..example.config(.ThisBrowser) })?
+    let open = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain } {
+        example.start_clock()
+        let key = example.encoded(example.DEV_KEY)
+        provide { example.Server(closed) } {
+            assert http.call(.Get, "/signin/dev?as=ann%40example.com&key=").status == 404
+            assert http.call(.Get, "/signin/dev?as=ann%40example.com&key=$key").status == 404
+        }
+        provide { example.Server(open) } {
+            assert http.call(.Get, "/signin/dev?as=ann%40example.com&key=wrong").status == 404
+            assert http.call(.Get, "/signin/dev?as=eve%40example.com&key=$key").status == 404
+            let r = http.call(.Get, "/signin/dev?as=ann%40example.com&key=$key")
+            assert r.status == 303 && example.set_cookie(r, "__Host-session") is .Some(_)
+        }
+    }
+}
+
+test "flow: nothing secret is logged" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Sim, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        let _ = b.ask("ann@example.com")
+        let .Some(m) = example.mail() else { assert false; return }
+        for _ in 0..6 { let _ = b.post("/signin/code", "code=000001") }
+        assert b.get(example.link_in(m)).status == 200
+        let _ = b.use_link(example.link_in(m))
+        let said = ""
+        for r in std.sim.Log.records() {
+            said.push("${r.target} ${r.msg}")
+            for f in r.fields { said.push(" ${f.key}=${std.text.show(f.value)}") }
+            said.push("\n")
+        }
+        assert said.contains("Signed in")
+        let token = example.link_in(m)["/signin/link/".len()..].clone()
+        assert !said.contains(example.code_in(m)) && !said.contains(token) && !said.contains("ann@") && !said.contains(b.cookie())
+    }
+}
+
+test "flow: a new key, with the old one as previous_key, keeps sessions and links" {
+    let old = signin.Site.from(example.config(.ThisBrowser))?
+    let new = signin.Site.from(signin.Config { key: std.Redacted.new("a new key, also at least 32 bytes long"), previous_key: std.Redacted.new(example.KEY.clone()), ..example.config(.ThisBrowser) })?
+    let only_new = signin.Site.from(signin.Config { key: std.Redacted.new("a new key, also at least 32 bytes long"), ..example.config(.ThisBrowser) })?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain } {
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        let c = example.browser("203.0.113.2")?
+        let link = provide { example.Server(old) } {
+            assert b.sign_in("ann@example.com")
+            let _ = c.ask("bob@example.com")
+            let .Some(m) = example.mail() else { assert false; return }
+            example.link_in(m)
+        }
+        provide { example.Server(new) } {
+            assert b.home().starts_with("Hello ann@example.com")
+            assert example.location(c.use_link(link)) == "/"
+        }
+        // The session moved to the new key when it was first seen.
+        provide { example.Server(only_new) } { assert b.home().starts_with("Hello ann@example.com") }
+    }
+}
+
+test "flow: with the store in SQLite" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), sql.sqlite.Memory, signin.Store.Sql, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        let _ = signin.migrate()?
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        assert b.sign_in("ann@example.com") && b.home().starts_with("Hello ann@example.com")
+        let _ = b.ask("ann@example.com")
+        let .Some(m) = example.mail() else { assert false; return }
+        assert example.location(example.link_from("203.0.113.2", example.link_in(m))?) == "/"
+        example.minutes(31 * 24 * 60)
+        signin.tidy(site)?
+        assert sql.scalar<i64>("SELECT count(*) FROM signin_sessions", [])? == 0
+        assert sql.scalar<i64>("SELECT count(*) FROM signin_counts", [])? == 0
+    }
+}
+
+test "flow: on an http.Exchange" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List(example.people()), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Exchanged(site) } {
+        example.start_clock()
+        let asked = http.call_exchange(http.TestReq.post("/signin").header("Origin", example.URL).header("Content-Type", "application/x-www-form-urlencoded").body_text("address=ann%40example.com"))
+        // A client that kept no cookie of the first page is told the code needs one.
+        assert asked.status == 303 && asked.header("Location") == .Some("/signin/code?e=cookies")
+        let .Some(m) = example.mail() else { assert false; return }
+        let token = example.link_in(m)["/signin/link/".len()..].clone()
+        assert http.call_exchange(http.TestReq.get(example.link_in(m))).status == 200
+        let entered = http.call_exchange(http.TestReq.post("/signin/link").header("Origin", example.URL).header("Content-Type", "application/x-www-form-urlencoded").body_text("token=$token"))
+        assert entered.status == 303
+        let cookie = ""
+        for c in entered.headers_all("Set-Cookie") { if c.starts_with("__Host-session=") { cookie = c[..(c.find(";") ?? 0)].clone() } }
+        let home = http.call_exchange(http.TestReq.get("/").header("Cookie", cookie))
+        assert home.status == 200 && (home.body_text() ?? "") == "Hello ann@example.com"
+    }
+}

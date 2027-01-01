@@ -1,0 +1,149 @@
+/// The store in the app's database, through `sql.Db`: SQL that Postgres and SQLite both run.
+namespace signin
+
+/// One change to the library's tables, in order. They're tracked in `signin_migrations`, apart
+/// from the app's own `sql.migrate` (`schema_migrations`), so the versions never meet.
+@derive(Show)
+pub struct signin.Step {
+    pub version: i64
+    pub name: str
+    /// Statements, one each, run in one transaction with the row that records it.
+    pub statements: Vec<str>
+}
+
+/// The library's tables, all named `signin_`, keyed by the app's account id (text).
+pub fn signin.steps() -> Vec<signin.Step> {
+    [signin.Step {
+        version: 1,
+        name: "logins, sessions and counters",
+        statements: [
+            "CREATE TABLE signin_logins (link TEXT PRIMARY KEY, account TEXT NOT NULL, selector TEXT NOT NULL, code TEXT NOT NULL, tries BIGINT NOT NULL, goes_to TEXT NOT NULL, expires BIGINT NOT NULL)",
+            "CREATE INDEX signin_logins_selector ON signin_logins (selector)",
+            "CREATE INDEX signin_logins_account ON signin_logins (account)",
+            "CREATE TABLE signin_sessions (hash TEXT PRIMARY KEY, account TEXT NOT NULL, expires BIGINT NOT NULL, renewed BIGINT NOT NULL)",
+            "CREATE INDEX signin_sessions_account ON signin_sessions (account)",
+            "CREATE TABLE signin_counts (counter TEXT NOT NULL, at_ms BIGINT NOT NULL)",
+            "CREATE INDEX signin_counts_counter ON signin_counts (counter, at_ms)",
+        ],
+    }]
+}
+
+/// Makes or brings up to date the library's tables, and answers how many steps it took. Run it
+/// when the app starts, beside its own `sql.migrate`.
+pub fn signin.migrate() -> u64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TABLE IF NOT EXISTS signin_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL)", [])?
+    let done: Vec<i64> = sql.column<i64>(sql"SELECT version FROM signin_migrations ORDER BY version")?
+    let ran: u64 = 0
+    for step in signin.steps() {
+        if done.contains(step.version) { continue }
+        sql.tx_write { mut tx =>
+            for s in step.statements { let _ = tx.exec(sql.unsafe_raw(s))? }
+            let v = step.version
+            let name = step.name.clone()
+            let _ = tx.exec(sql"INSERT INTO signin_migrations (version, name) VALUES ($v, $name)")?
+        }?
+        ran += 1
+    }
+    ran
+}
+
+@derive(sql.Row)
+priv struct signin.EntryRow {
+    account: str
+    goes_to: str
+}
+
+@derive(sql.Row)
+priv struct signin.SessionRow {
+    account: str
+    expires: i64
+    renewed: i64
+}
+
+/// `e` as the store says it.
+priv fn signin.unavailable(e: sql.Error) -> signin.Unavailable {
+    signin.Unavailable { why: "database: ${std.text.show(e)}", transient: e is .Connection | .Timeout | .Busy }
+}
+
+/// Keeps the rows in the app's database. Run `signin.migrate()` first.
+pub layer signin.Store.Sql: signin.Store needs { sql.Db } {
+    fn count(counter: str, most: u64, since: i64, now: i64) -> bool fails { signin.Unavailable } {
+        let m = most.to_i64()
+        // One statement, so that requests at once can't both take the last one.
+        let n = sql"INSERT INTO signin_counts (counter, at_ms) SELECT $counter, $now WHERE (SELECT count(*) FROM signin_counts WHERE counter = $counter AND at_ms > $since) < $m".exec() catch { e => fail signin.unavailable(e) }
+        n == 1
+    }
+
+    fn save_login(l: signin.Login) fails { signin.Unavailable } {
+        let account = l.account.clone()
+        let selector = l.selector.clone()
+        let link = l.link.clone()
+        let code = l.code.clone()
+        let next = l.next.clone()
+        let expires = l.expires
+        let done = try {
+            sql.tx_write { mut tx =>
+                let _ = tx.exec(sql"UPDATE signin_logins SET code = '' WHERE (account = $account AND account <> '') OR selector = $selector")?
+                let _ = tx.exec(sql"INSERT INTO signin_logins (link, account, selector, code, tries, goes_to, expires) VALUES ($link, $account, $selector, $code, 0, $next, $expires)")?
+            }?
+        }
+        if done is .Err(e) { fail signin.unavailable(e) }
+    }
+
+    fn use_link(link: str, now: i64) -> Option<signin.Entry> fails { signin.Unavailable } {
+        // One statement, so a link works once even when it's sent twice at once.
+        let row = sql"DELETE FROM signin_logins WHERE link = $link AND expires > $now RETURNING account, goes_to".returning_opt<signin.EntryRow>() catch { e => fail signin.unavailable(e) }
+        row.map { move r => signin.Entry { account: r.account, next: r.goes_to } }
+    }
+
+    fn use_code(selector: str, code: str, tries: u64, now: i64) -> signin.Tried fails { signin.Unavailable } {
+        let most = tries.to_i64()
+        // Each try counts before the code is compared, so tries sent at once get no more.
+        let counted = sql"UPDATE signin_logins SET tries = tries + 1 WHERE selector = $selector AND code <> '' AND expires > $now AND tries < $most".exec() catch { e => fail signin.unavailable(e) }
+        if counted == 0 {
+            let waiting = sql"SELECT count(*) FROM signin_logins WHERE selector = $selector AND code <> '' AND expires > $now".scalar<i64>() catch { e => fail signin.unavailable(e) }
+            return if waiting > 0 { signin.Tried.Spent } else { signin.Tried.Nothing }
+        }
+        let row = sql"DELETE FROM signin_logins WHERE selector = $selector AND code = $code AND code <> '' AND expires > $now AND tries <= $most RETURNING account, goes_to".returning_opt<signin.EntryRow>() catch { e => fail signin.unavailable(e) }
+        match row {
+            .Some(r) => signin.Tried.Used(signin.Entry { account: r.account, next: r.goes_to }),
+            .None => signin.Tried.Wrong,
+        }
+    }
+
+    fn start_session(hash: str, account: str, now: i64, expires: i64) fails { signin.Unavailable } {
+        let _ = sql"INSERT INTO signin_sessions (hash, account, expires, renewed) VALUES ($hash, $account, $expires, $now)".exec() catch { e => fail signin.unavailable(e) }
+    }
+
+    fn session(hash: str, now: i64) -> Option<signin.Kept> fails { signin.Unavailable } {
+        let row = sql"SELECT account, expires, renewed FROM signin_sessions WHERE hash = $hash AND expires > $now".query_opt<signin.SessionRow>() catch { e => fail signin.unavailable(e) }
+        row.map { move r => signin.Kept { account: r.account, expires: r.expires, renewed: r.renewed } }
+    }
+
+    fn renew(hash: str, new_hash: str, now: i64, expires: i64) fails { signin.Unavailable } {
+        let _ = sql"UPDATE signin_sessions SET hash = $new_hash, expires = $expires, renewed = $now WHERE hash = $hash".exec() catch { e => fail signin.unavailable(e) }
+    }
+
+    fn end_session(hash: str) fails { signin.Unavailable } {
+        let _ = sql"DELETE FROM signin_sessions WHERE hash = $hash".exec() catch { e => fail signin.unavailable(e) }
+    }
+
+    fn end_sessions(account: str) fails { signin.Unavailable } {
+        let done = try {
+            sql.tx_write { mut tx =>
+                let _ = tx.exec(sql"DELETE FROM signin_sessions WHERE account = $account")?
+                let _ = tx.exec(sql"DELETE FROM signin_logins WHERE account = $account")?
+            }?
+        }
+        if done is .Err(e) { fail signin.unavailable(e) }
+    }
+
+    fn tidy(now: i64, counted_before: i64) fails { signin.Unavailable } {
+        let done = try {
+            let _ = sql"DELETE FROM signin_sessions WHERE expires <= $now".exec()?
+            let _ = sql"DELETE FROM signin_logins WHERE expires <= $now".exec()?
+            let _ = sql"DELETE FROM signin_counts WHERE at_ms < $counted_before".exec()?
+        }
+        if done is .Err(e) { fail signin.unavailable(e) }
+    }
+}

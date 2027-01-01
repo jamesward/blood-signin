@@ -1,0 +1,444 @@
+/// Signing in: the routes, what each does, and sessions.
+namespace signin
+
+/// How many route ids the library takes, from `Config.first_route` up.
+pub const signin.ROUTE_COUNT: u32 = 8
+
+@derive(Copy, Eq)
+priv enum signin.Route {
+    /// `GET <prefix>`: the address.
+    Ask
+    /// `POST <prefix>`: mails a link and a code.
+    Asked
+    /// `GET <prefix>/code`: the code.
+    Code
+    /// `POST <prefix>/code`: checks it.
+    Typed
+    /// `GET <prefix>/link/{token}`: the link's button.
+    Link
+    /// `POST <prefix>/link`: uses the link.
+    Linked
+    /// `POST <prefix>/out`: signs out.
+    Out
+    /// `GET <prefix>/dev`: signs in without mail, in development.
+    Dev
+}
+
+priv const ROUTES: [(http.Method, str, signin.Route); 8] = [
+    (.Get, "", .Ask),
+    (.Post, "", .Asked),
+    (.Get, "/code", .Code),
+    (.Post, "/code", .Typed),
+    (.Get, "/link/{token}", .Link),
+    (.Post, "/link", .Linked),
+    (.Post, "/out", .Out),
+    (.Get, "/dev", .Dev),
+]
+
+/// Adds the library's routes to the app's router, with ids from `Config.first_route` on.
+pub fn signin.routes(s: signin.Site, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let first = s.config.first_route
+    for i in 0..ROUTES.len() { b.add(ROUTES[i].0, "${s.config.prefix}${ROUTES[i].1}", first + i.to_u32())? }
+}
+
+/// The path of the sign-out form's `action`: a `POST` there signs out.
+pub fn signin.Site.sign_out_path(s: signin.Site) -> str { "${s.config.prefix}/out" }
+
+/// The path of the sign-in page, with `next` when it's a same-site path.
+pub fn signin.Site.sign_in_path(s: signin.Site, next: str) -> str {
+    let out = s.config.prefix.clone()
+    if signin.same_site_path(next) {
+        out.push("?next=")
+        std.url.encode_component(mut out, next)
+    }
+    out
+}
+
+/// What went wrong at the last step, carried in the `e` of the page it redirects to.
+@derive(Copy, Eq)
+priv enum signin.Problem { Address, Slow, Wrong, Spent, Expired, Link, Cookies, Busy }
+
+priv fn signin.Problem.key(p: signin.Problem) -> str {
+    match p {
+        .Address => "address",
+        .Slow => "slow",
+        .Wrong => "wrong",
+        .Spent => "spent",
+        .Expired => "expired",
+        .Link => "link",
+        .Cookies => "cookies",
+        .Busy => "busy",
+    }
+}
+
+priv fn signin.problem_of(key: str) -> Option<signin.Problem> {
+    match key {
+        "address" => .Some(signin.Problem.Address),
+        "slow" => .Some(signin.Problem.Slow),
+        "wrong" => .Some(signin.Problem.Wrong),
+        "spent" => .Some(signin.Problem.Spent),
+        "expired" => .Some(signin.Problem.Expired),
+        "link" => .Some(signin.Problem.Link),
+        "cookies" => .Some(signin.Problem.Cookies),
+        "busy" => .Some(signin.Problem.Busy),
+        _ => .None,
+    }
+}
+
+priv fn signin.Problem.text(p: signin.Problem, s: signin.Site) -> str {
+    let minutes = s.config.lifetimes.login_ms / 60_000
+    match p {
+        .Address => "That isn't an email address.",
+        .Slow => "That's too many requests for now. Try again in a few minutes, or use the last mail you got.",
+        .Wrong => "That code doesn't work. Check the latest mail: only its code works.",
+        .Spent => "That's too many tries of this code. Open the link in the mail instead, or ask for another mail.",
+        .Expired => "Nothing waits for a code here: it was used, or it's more than $minutes minutes old. Ask for another mail.",
+        .Link => "That link doesn't work: it was used, or it's more than $minutes minutes old. Ask for another mail.",
+        .Cookies => "Your browser didn't keep this site's cookie. Allow cookies for this site to sign in.",
+        .Busy => "The server can't sign you in now. Try again in a minute.",
+    }
+}
+
+/// Whom a request is from: their account, by their session cookie.
+pub struct signin.Session {
+    pub account: str
+    /// The cookie that renews the session, when this request renewed it.
+    priv renewal: Option<str>
+}
+
+/// `r` with the renewed session cookie, when this request renewed the session. Put it on every
+/// answer to a request that `signin.session` was asked about.
+pub fn signin.Session.attach(se: signin.Session, move r: http.Response) -> http.Response {
+    match se.renewal {
+        .Some(c) => r.with_added_header("Set-Cookie", c),
+        .None => r,
+    }
+}
+
+/// Whether this request renewed the session.
+pub fn signin.Session.renewed(se: signin.Session) -> bool { se.renewal.is_some() }
+
+/// The session of `req`, if it has one that works and the directory still allows its account.
+/// A session older than `renew_after_ms` is renewed: `Session.attach` adds its new cookie.
+pub fn signin.session(s: signin.Site, req: http.Request) -> Option<signin.Session> needs { signin.Store, signin.Directory, std.sys.Clock, crypto.Crypto } fails { signin.Unavailable } {
+    let .Some(token) = s.cookie_of(req, "") else { return .None }
+    if !signin.is_secret(token) { return .None }
+    let now = signin.now_ms()
+    let hashes = s.hashes(.Session, token)?
+    for i in 0..hashes.len() {
+        let .Some(kept) = signin.Store.session(hashes[i], now)? else { continue }
+        if !signin.Directory.allows(kept.account)? { return .None }
+        let t = s.config.lifetimes
+        let due = now - kept.renewed >= t.renew_after_ms
+        // A session of the previous key moves to the current one at once.
+        if due || i > 0 {
+            let expires = if due { now + t.session_ms } else { kept.expires }
+            signin.Store.renew(hashes[i], hashes[0], if due { now } else { kept.renewed }, expires)?
+        }
+        let renewal: Option<str> = if due { .Some(s.set_cookie("", token, (t.session_ms / 1000).to_u64())) } else { .None }
+        return .Some(signin.Session { account: kept.account.clone(), renewal })
+    }
+    .None
+}
+
+/// Ends every session of `account`, for signing out everywhere and for an app that shuts
+/// someone out, and drops the links and codes mailed to it.
+pub fn signin.end_sessions(account: str) needs { signin.Store } fails { signin.Unavailable } {
+    signin.Store.end_sessions(account)?
+}
+
+/// Deletes expired links, codes and sessions, and counts too old to matter: run it now and then
+/// (every few minutes), from the app's ticker.
+pub fn signin.tidy(s: signin.Site) needs { signin.Store, std.sys.Clock } fails { signin.Unavailable } {
+    let l = s.config.limits
+    let longest = std.num.max<i64>(l.client.window_ms, std.num.max<i64>(l.address.window_ms, l.address_day.window_ms))
+    let now = signin.now_ms()
+    signin.Store.tidy(now, now - longest)?
+}
+
+/// Answers a request for one of the library's routes, and `None` for any other route. `client`
+/// is the client's address as the app knows it (behind a proxy, the hop it trusts), which the
+/// limits count by.
+pub fn signin.handle(s: signin.Site, req: http.Request, client: str) -> Option<http.Response> needs { signin.Directory, signin.Store, signin.Look, signin.Letters, smtp.Outbox, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let id = req.route_id()
+    let first = s.config.first_route
+    if id < first || id - first >= signin.ROUTE_COUNT { return .None }
+    let route = ROUTES[(id - first).to_u64()].2
+    let answer = try signin.answer(s, route, req, client)
+    match answer {
+        .Ok(r) => .Some(signin.guarded(move r)),
+        .Err(signin.Unavailable { why, transient }) => {
+            std.Log.log(if transient { .Warn } else { .Error }, "signin", "Sign-in failed", [.Str("error", why)])
+            .Some(signin.guarded(s.show(503, "Try again", .Some(signin.Problem.Busy.text(s)), whatwg.render(signin.Said { text: "Nothing changed.", start: s.url("") }))))
+        },
+    }
+}
+
+/// Headers of every answer: never cached, no referrer beyond this site, no sniffing.
+priv fn signin.guarded(move r: http.Response) -> http.Response {
+    r.with_header("Cache-Control", "no-store").with_header("Referrer-Policy", "same-origin").with_header("X-Content-Type-Options", "nosniff")
+}
+
+/// The most bytes of a form.
+priv const MOST_FORM: u64 = 16_384
+
+priv fn signin.answer(s: signin.Site, route: signin.Route, req: http.Request, client: str) -> http.Response needs { signin.Directory, signin.Store, signin.Look, signin.Letters, smtp.Outbox, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { signin.Unavailable } {
+    let query = http.Form.parse(std.text.from_utf8_lossy(req.query()))
+    let problem = signin.problem_of(signin.field(query, "e"))
+    if req.method() == .Post {
+        if !signin.same_origin(s, req) {
+            return s.show(403, "Not sent", .Some("That form didn't come from ${s.config.public_url}. Open the site there and try again."), whatwg.render(signin.Said { text: "Nothing changed.", start: s.url("") }))
+        }
+        if req.body_bytes().len() > MOST_FORM { return s.show(413, "Too large", .Some("That's more than this form takes."), whatwg.render(signin.Said { text: "Nothing changed.", start: s.url("") })) }
+    }
+    let form = if req.method() == .Post { http.Form.parse(std.text.from_utf8_lossy(req.body_bytes())) } else { [] }
+    match route {
+        .Ask => {
+            let next = signin.path_or_empty(signin.field(query, "next"))
+            if signin.session(s, req)? is .Some(se) { return se.attach(signin.go(s.next_or_home(next))) }
+            let page = s.show(if problem.is_some() { 400 } else { 200 }, "Sign in", s.said(problem), whatwg.render(signin.AskForm { action: s.url(""), next, app_name: s.config.app_name.clone() }))
+            page.with_added_header("Set-Cookie", s.check_cookie())
+        },
+        .Asked => signin.ask(s, req, form, client)?,
+        .Code => {
+            if s.pending(req, form) is .Some(p) {
+                let page = s.show(if problem.is_some() { 400 } else { 200 }, "Check your mail", s.said(problem), whatwg.render(signin.CodeForm {
+                    address: p.address.clone(),
+                    minutes: (s.config.lifetimes.login_ms / 60_000).to_u64(),
+                    action: s.url("/code"),
+                    again: s.url(""),
+                    start: s.url(""),
+                    next: p.next.clone(),
+                }))
+                return page.with_added_header("Set-Cookie", s.check_cookie())
+            }
+            if problem != .Some(signin.Problem.Cookies) { return signin.go(s.config.prefix) }
+            match s.config.code_scope {
+                .ThisBrowser => s.show(200, "Check your mail", .None, whatwg.render(signin.NoCookies { start: s.url("") })),
+                .AnyBrowser => s.show(200, "Check your mail", .None, whatwg.render(signin.AddressCodeForm { action: s.url("/code"), start: s.url("") })),
+            }
+        },
+        .Typed => signin.type_code(s, req, form)?,
+        .Link => {
+            let text = req.param(0) ?? ""
+            if signin.link_secret(text) is .None { return s.show(404, "Not found", .Some("That isn't a link to sign in with."), whatwg.render(signin.Said { text: "Ask for a new mail.", start: s.url("") })) }
+            s.show(200, "Sign in", .None, whatwg.render(signin.ConfirmForm { action: s.url("/link"), token: text, app_name: s.config.app_name.clone() }))
+        },
+        .Linked => signin.use_link(s, req, form)?,
+        .Out => {
+            if s.cookie_of(req, "") is .Some(token) && signin.is_secret(token) {
+                for h in s.hashes(.Session, token)? { signin.Store.end_session(h)? }
+            }
+            signin.go(s.config.prefix).with_added_header("Set-Cookie", s.set_cookie("", "", 0))
+        },
+        .Dev => signin.dev(s, req, query)?,
+    }
+}
+
+/// `POST <prefix>`: mails a link and a code when the address is someone's, and answers the same
+/// either way.
+priv fn signin.ask(s: signin.Site, req: http.Request, form: [(str, str)], client: str) -> http.Response needs { signin.Directory, signin.Store, signin.Letters, smtp.Outbox, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { signin.Unavailable } {
+    let next = signin.path_or_empty(signin.field(form, "next"))
+    let .Some(address) = signin.address_of(signin.field(form, "address")) else { return signin.go(s.with_problem("", .Address, next)) }
+    let now = signin.now_ms()
+    let l = s.config.limits
+    // All counted before the directory is asked, so that a limit tells nobody who has an account.
+    if !s.count("client\n$client", l.client, now)? || !s.count("address\n$address", l.address, now)? || !s.count("day\n$address", l.address_day, now)? {
+        std.Log.log(.Info, "signin", "Sign-in refused", [.Str("why", "limit")])
+        return signin.go(s.with_problem("", .Slow, next))
+    }
+    let browser = signin.new_secret()?
+    let link = signin.new_secret()?
+    let code = signin.new_code()?
+    let selector = s.selector(browser, address)?
+    let found = signin.Directory.find(address)?
+    let account = if found is .Some(a) { a.id.clone() } else { "" }
+    let name = if found is .Some(a) { a.name.clone() } else { "" }
+    let expires = now + s.config.lifetimes.login_ms
+    // Kept whether or not the address is someone's, so both take the same work.
+    signin.Store.save_login(signin.Login { link: s.hash(.Link, link)?, account: account.clone(), selector: selector.clone(), code: s.hash(.Code, "$selector\n$code")?, next: next.clone(), expires })?
+    let url = html.Url.parse("${s.config.public_url}${s.config.prefix}/link/${signin.link_text(link)}") catch { _ => fail signin.Unavailable { why: "public_url makes no link" } }
+    let written = signin.Letters.letter(signin.Letter { to: address.clone(), name, app_name: s.config.app_name.clone(), code, link: url, minutes: (s.config.lifetimes.login_ms / 60_000).to_u64(), scope: s.config.code_scope })
+    let m = smtp.Message { to: address.clone(), kind: "sign-in", ..written }
+    if !account.is_empty() && !smtp.Outbox.put(m) {
+        // The same answer all the same: a different one would say that the address is someone's.
+        std.Log.log(.Error, "signin", "Sign-in mail not sent", [.Str("why", "the outbox is full")])
+    }
+    let cookies_on = s.cookie_of(req, "-check").is_some() || s.cookie_of(req, "-signin").is_some() || s.cookie_of(req, "").is_some()
+    let to = if cookies_on { "${s.config.prefix}/code" } else { s.with_problem("/code", .Cookies, "") }
+    signin.go(to).with_added_header("Set-Cookie", s.set_cookie("-signin", signin.pending_value(browser, address, next), (s.config.lifetimes.login_ms / 1000).to_u64()))
+}
+
+/// `POST <prefix>/code`.
+priv fn signin.type_code(s: signin.Site, req: http.Request, form: [(str, str)]) -> http.Response needs { signin.Directory, signin.Store, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { signin.Unavailable } {
+    let .Some(p) = s.pending(req, form) else { return signin.go(s.with_problem("/code", .Cookies, "")) }
+    let code = signin.code_digits(signin.field(form, "code"))
+    if code.len() != 6 { return signin.go(s.with_problem("/code", .Wrong, "")) }
+    let now = signin.now_ms()
+    let tried = signin.Tried.Nothing
+    let selectors = match s.config.code_scope {
+        .ThisBrowser => s.hashes(.Browser, p.browser)?,
+        .AnyBrowser => s.hashes(.Address, p.address)?,
+    }
+    for sel in selectors {
+        tried = signin.Store.use_code(sel, s.hash(.Code, "$sel\n$code")?, s.config.limits.tries, now)?
+        if !(tried is .Nothing) { break }
+    }
+    match tried {
+        .Used(e) => {
+            if e.account.is_empty() || !signin.Directory.allows(e.account)? { return signin.go(s.with_problem("/code", .Wrong, "")) }
+            signin.enter(s, e.account, e.next)?
+        },
+        .Wrong => {
+            std.Log.log(.Info, "signin", "Code refused", [.Str("why", "wrong")])
+            signin.go(s.with_problem("/code", .Wrong, ""))
+        },
+        .Spent => {
+            std.Log.log(.Info, "signin", "Code refused", [.Str("why", "tries spent")])
+            signin.go(s.with_problem("/code", .Spent, ""))
+        },
+        .Nothing => signin.go(s.with_problem("/code", .Expired, "")),
+    }
+}
+
+/// `POST <prefix>/link`.
+priv fn signin.use_link(s: signin.Site, _req: http.Request, form: [(str, str)]) -> http.Response needs { signin.Directory, signin.Store, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { signin.Unavailable } {
+    let .Some(secret) = signin.link_secret(signin.field(form, "token")) else { return signin.go(s.with_problem("", .Link, "")) }
+    let now = signin.now_ms()
+    for h in s.hashes(.Link, secret)? {
+        let .Some(e) = signin.Store.use_link(h, now)? else { continue }
+        if e.account.is_empty() || !signin.Directory.allows(e.account)? { break }
+        return signin.enter(s, e.account, e.next)?
+    }
+    std.Log.log(.Info, "signin", "Link refused", [])
+    signin.go(s.with_problem("", .Link, ""))
+}
+
+/// `GET <prefix>/dev?as=<address>&key=<dev_key>`: only with a dev key, else a 404 like any other
+/// path that isn't there.
+priv fn signin.dev(s: signin.Site, _req: http.Request, query: [(str, str)]) -> http.Response needs { signin.Directory, signin.Store, signin.Look, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { signin.Unavailable } {
+    let key = s.config.dev_key.expose()
+    let given = signin.field(query, "key")
+    let nothing = s.show(404, "Not found", .None, whatwg.render(signin.Said { text: "There's nothing here.", start: s.url("") }))
+    if key.is_empty() || !std.crypto.ct_eq(std.bytes.of_str(key), std.bytes.of_str(given)) { return nothing }
+    let .Some(address) = signin.address_of(signin.field(query, "as")) else { return nothing }
+    let .Some(a) = signin.Directory.find(address)? else { return nothing }
+    signin.enter(s, a.id, "")?
+}
+
+/// Starts a session for `account`, and goes on to `next`.
+priv fn signin.enter(s: signin.Site, account: str, next: str) -> http.Response needs { signin.Store, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { signin.Unavailable } {
+    let token = signin.new_secret()?
+    let now = signin.now_ms()
+    let t = s.config.lifetimes
+    signin.Store.start_session(s.hash(.Session, token)?, account, now, now + t.session_ms)?
+    std.Log.log(.Info, "signin", "Signed in", [])
+    signin.go(s.next_or_home(next))
+        .with_added_header("Set-Cookie", s.set_cookie("", token, (t.session_ms / 1000).to_u64()))
+        .with_added_header("Set-Cookie", s.set_cookie("-signin", "", 0))
+}
+
+/// What the cookie between the steps holds.
+priv struct signin.Pending {
+    browser: str
+    address: str
+    next: str
+}
+
+priv fn signin.pending_value(browser: str, address: str, next: str) -> str {
+    "$browser.${std.enc.hex_str(std.bytes.of_str(address))}.${std.enc.hex_str(std.bytes.of_str(next))}"
+}
+
+/// The cookie between the steps, when it's there and whole. With `.AnyBrowser`, a form's
+/// `address` stands in for it.
+priv fn signin.Site.pending(s: signin.Site, req: http.Request, form: [(str, str)]) -> Option<signin.Pending> {
+    if s.cookie_of(req, "-signin") is .Some(v) {
+        let parts = v.split(".")
+        if parts.len() == 3 && signin.is_secret(parts[0]) {
+            let address = signin.hex_text(parts[1])
+            let next = signin.hex_text(parts[2])
+            if signin.address_of(address) is .Some(a) {
+                return .Some(signin.Pending { browser: parts[0].clone(), address: a, next: signin.path_or_empty(next) })
+            }
+        }
+    }
+    if s.config.code_scope == .AnyBrowser && signin.address_of(signin.field(form, "address")) is .Some(a) {
+        return .Some(signin.Pending { browser: "", address: a, next: "" })
+    }
+    .None
+}
+
+priv fn signin.hex_text(h: str) -> str {
+    let bytes = std.enc.hex_decode_vec(h) catch { std.Malformed { .. } => return "" }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+/// What finds the login again when its code is typed.
+priv fn signin.Site.selector(s: signin.Site, browser: str, address: str) -> str needs { crypto.Crypto } fails { signin.Unavailable } {
+    match s.config.code_scope {
+        .ThisBrowser => s.hash(.Browser, browser)?,
+        .AnyBrowser => s.hash(.Address, address)?,
+    }
+}
+
+/// Counts one more against `limit` for `what`, which is kept only as a hash.
+priv fn signin.Site.count(s: signin.Site, what: str, limit: signin.Limit, now: i64) -> bool needs { signin.Store, crypto.Crypto } fails { signin.Unavailable } {
+    signin.Store.count(s.hash(.Counter, "${limit.window_ms}\n$what")?, limit.most, now - limit.window_ms, now)?
+}
+
+priv fn signin.path_or_empty(p: str) -> str { if signin.same_site_path(p) { p.clone() } else { "" } }
+
+/// A form's or a query's field, without NUL bytes (which Postgres refuses).
+priv fn signin.field(form: [(str, str)], name: str) -> str {
+    for (k, v) in form { if k == name { return if v.contains("\0") { "" } else { v.clone() } } }
+    ""
+}
+
+/// `<prefix><rest>?e=<problem>`, with `next` too when there is one.
+priv fn signin.Site.with_problem(s: signin.Site, rest: str, p: signin.Problem, next: str) -> str {
+    let out = "${s.config.prefix}$rest?e=${p.key()}"
+    if !next.is_empty() {
+        out.push("&next=")
+        std.url.encode_component(mut out, next)
+    }
+    out
+}
+
+/// A page of the library's routes, by `rest`: `""` is `<prefix>`.
+priv fn signin.Site.url(s: signin.Site, rest: str) -> html.Url {
+    (try html.Url.parse("${s.config.prefix}$rest")).ok() ?? html.Url.invalid()
+}
+
+/// What to say of `p`, if anything.
+priv fn signin.Site.said(s: signin.Site, p: Option<signin.Problem>) -> Option<str> {
+    if p is .Some(q) { .Some(q.text(s)) } else { .None }
+}
+
+priv fn signin.Site.show(s: signin.Site, status: u16, title: str, move problem: Option<str>, move content: html.Html) -> http.Response needs { signin.Look } {
+    let page = signin.Look.page(signin.Page { app_name: s.config.app_name.clone(), title: title.clone(), problem, content })
+    http.Response.html(status, page)
+}
+
+priv fn signin.go(to: str) -> http.Response { http.Response { status: 303, content_type: "text/plain", headers: "Location: $to\r\n", body: .Text("") } }
+
+/// A cookie of the library's, by the suffix of its name: `""` is the session's.
+priv fn signin.Site.cookie_name(s: signin.Site, suffix: str) -> str {
+    if s.secure { "__Host-${s.config.cookie}$suffix" } else { "${s.config.cookie}$suffix" }
+}
+
+/// `Set-Cookie`'s value. `__Host-` needs `Secure`, `Path=/` and no `Domain`, and keeps other
+/// subdomains and plain `http` from setting it.
+priv fn signin.Site.set_cookie(s: signin.Site, suffix: str, value: str, age_s: u64) -> str {
+    http.Cookie.format(s.cookie_name(suffix), value, http.CookieOptions { http_only: true, secure: s.secure, same_site: .Lax, path: "/", max_age: .Some(age_s) }) ?? ""
+}
+
+/// The cookie that says a browser keeps this site's cookies.
+priv fn signin.Site.check_cookie(s: signin.Site) -> str { s.set_cookie("-check", "1", 86_400) }
+
+/// A cookie's value, by the one name that the scheme of `public_url` implies.
+priv fn signin.Site.cookie_of(s: signin.Site, req: http.Request, suffix: str) -> Option<str> {
+    let header = req.header("cookie") ?? ""
+    let v = http.Cookie.get(header, s.cookie_name(suffix))
+    if v is .Some(t) && t.is_empty() { return .None }
+    v
+}

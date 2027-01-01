@@ -1,0 +1,104 @@
+/// Settings, `next`, origins, and how secrets are written.
+namespace signin
+
+priv const KEY: str = "0123456789abcdef0123456789abcdef"
+
+priv fn signin.a_config() -> signin.Config {
+    signin.Config { public_url: "https://app.example", key: std.Redacted.new(KEY.clone()), app_name: "App", first_route: 100 }
+}
+
+priv fn signin.refused(c: signin.Config) -> str {
+    match try signin.Site.from(c.clone()) {
+        .Ok(_) => "",
+        .Err(e) => e.setting.clone(),
+    }
+}
+
+test "config: the defaults" {
+    let s = signin.Site.from(signin.a_config())?
+    let c = s.config()
+    assert c.code_scope == .ThisBrowser && c.prefix == "/signin" && c.home == "/" && c.cookie == "session"
+    assert c.limits.client == signin.Limit { most: 10, window_ms: 900_000 }
+    assert c.limits.address == signin.Limit { most: 3, window_ms: 900_000 }
+    assert c.limits.address_day == signin.Limit { most: 10, window_ms: 86_400_000 }
+    assert c.limits.tries == 5
+    assert c.lifetimes.login_ms == 900_000 && c.lifetimes.session_ms == 30 * 86_400_000 && c.lifetimes.renew_after_ms == 86_400_000
+    assert s.secure() && c.dev_key.expose().is_empty()
+    assert !signin.Site.from(signin.Config { public_url: "http://localhost:8080", ..signin.a_config() })?.secure()
+}
+
+test "config: what it refuses" {
+    let c = signin.a_config()
+    assert signin.refused(c) == ""
+    assert signin.refused(signin.Config { key: std.Redacted.new("short"), ..c.clone() }) == "key"
+    assert signin.refused(signin.Config { previous_key: std.Redacted.new("short"), ..c.clone() }) == "previous_key"
+    for url in ["ftp://app.example", "https://app.example/", "https://app.example/app", "https://", "https://a b", "https://u@app.example", "app.example"] {
+        assert signin.refused(signin.Config { public_url: url.clone(), ..c.clone() }) == "public_url"
+    }
+    for prefix in ["", "/", "signin", "/signin/", "//signin"] {
+        assert signin.refused(signin.Config { prefix: prefix.clone(), ..c.clone() }) == "prefix"
+    }
+    assert signin.refused(signin.Config { home: "https://evil.example", ..c.clone() }) == "home"
+    assert signin.refused(signin.Config { cookie: "a;b", ..c.clone() }) == "cookie"
+    assert signin.refused(signin.Config { limits: signin.Limits { tries: 0 }, ..c.clone() }) == "limits"
+    assert signin.refused(signin.Config { lifetimes: signin.Lifetimes { renew_after_ms: 2_592_000_000 }, ..c.clone() }) == "lifetimes"
+    assert signin.refused(signin.Config { dev_key: std.Redacted.new("short"), ..c.clone() }) == "dev_key"
+}
+
+test "config: the keys from the environment" {
+    let env = std.sys.EnvMap.from([("SIGNIN_KEY", "${KEY}new"), ("SIGNIN_PREVIOUS_KEY", KEY)])?
+    provide { std.sys.Env.Fixed(env) } {
+        let c = signin.a_config().with_env_keys()
+        assert c.key.expose() == "${KEY}new" && c.previous_key.expose() == KEY
+    }
+    provide { std.sys.Env.Empty } {
+        let c = signin.a_config().with_env_keys()
+        assert c.key.expose() == KEY && c.previous_key.expose().is_empty()
+    }
+}
+
+test "next: only a path on this site" {
+    for good in ["/", "/a", "/a/b?c=d&e=f#g", "/oauth/authorize?client_id=x"] { assert signin.same_site_path(good) }
+    for bad in ["", "a", "//evil.example", "/\\evil.example", "\\\\evil.example", "https://evil.example", "javascript:alert(1)", "/a\r\nSet-Cookie: x=y", "/a\nb", "/a b", "/\t/evil.example", " /a"] {
+        assert !signin.same_site_path(bad)
+    }
+    let s = signin.Site.from(signin.a_config())?
+    assert s.next_or_home("/after") == "/after" && s.next_or_home("//evil.example") == "/"
+}
+
+test "origin: this site's pages only" {
+    let url = "https://app.example"
+    assert signin.same_origin_of(url, .Some("https://app.example"), .None)
+    assert signin.same_origin_of(url, .None, .Some("same-origin"))
+    assert !signin.same_origin_of(url, .Some("https://evil.example"), .Some("same-origin"))
+    assert !signin.same_origin_of(url, .Some("http://app.example"), .None)
+    assert !signin.same_origin_of(url, .Some("null"), .None)
+    assert !signin.same_origin_of(url, .None, .Some("cross-site"))
+    assert !signin.same_origin_of(url, .None, .Some("same-site"))
+    // Missing both is refused.
+    assert !signin.same_origin_of(url, .None, .None)
+}
+
+test "secrets: how they're written" {
+    provide { std.sys.Host, crypto.Unaudited } {
+        let t = signin.new_secret()?
+        assert signin.is_secret(t) && t != signin.new_secret()?
+        let text = signin.link_text(t)
+        assert text.len() == 64 && signin.code_digits(text).is_empty()
+        assert signin.link_secret(text) == .Some(t.clone())
+        assert signin.link_secret(t) is .None && signin.link_secret("${text}a") is .None
+        for _ in 0..20 {
+            let code = signin.new_code()?
+            assert code.len() == 6 && signin.code_digits(code) == code
+        }
+        assert signin.code_digits(" 123 456\n") == "123456"
+        // Keyed: another key, or another purpose, is another hash.
+        let s = signin.Site.from(signin.a_config())?
+        let other = signin.Site.from(signin.Config { key: std.Redacted.new("${KEY}x"), previous_key: std.Redacted.new(KEY.clone()), ..signin.a_config() })?
+        let h = s.hash(.Session, t)?
+        assert h.len() == 64 && h != t && h != s.hash(.Link, t)?
+        assert other.hash(.Session, t)? != h
+        // The previous key's hash comes second.
+        assert other.hashes(.Session, t)? == [other.hash(.Session, t)?, h]
+    }
+}
