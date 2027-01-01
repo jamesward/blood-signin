@@ -177,8 +177,10 @@ field has six digits the form sends itself, once: shown again by Back, the page 
 Under the boxes, **Resend code** posts to `/signin/resend`.
 
 Its style is inline too (`signin.CODE_STYLE`), so `signin.Look.Plain` and the app's look both
-have it. To restyle the boxes, write rules for `.signin-boxes span` (and `span.next`, the box the
-next digit goes in) and `.signin-resend button` that are more specific than the library's.
+have it. Its rules start with `.signin-code`, so that they win over the app's rules for every
+`form`, `input` or `button`. To restyle the boxes, write rules at least as specific, after it:
+`.signin-code .signin-boxes span` (and `span.next`, the box the next digit goes in) and
+`.signin-code .signin-resend button`.
 
 Every page of the library has `Content-Security-Policy: ${signin.page_policy()}`, which allows
 the script and the style by their hashes and nothing inline besides. An app that sets its own
