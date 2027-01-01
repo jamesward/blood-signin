@@ -63,8 +63,9 @@ pub struct signin.Config {
     /// The app's name, for pages and mail.
     pub app_name: str
     /// The first of the app's route ids that are the library's: it takes `signin.ROUTE_COUNT`
-    /// of them, from this one up.
-    pub first_route: u32
+    /// of them, from this one up. `signin.FIRST_ROUTE` by default, far above the ids an app
+    /// numbers from 0.
+    pub first_route: u32 = signin.FIRST_ROUTE
     /// Where the library's pages are: a path that starts with `/` and doesn't end with one.
     pub prefix: str = "/signin"
     /// Where a sign-in goes when it has no `next`, a same-site path.
@@ -91,6 +92,10 @@ pub fn signin.Config.with_env_keys(move c: signin.Config) -> signin.Config needs
     if !previous.is_empty() { out.previous_key = std.Redacted.new(previous) }
     out
 }
+
+/// The default `first_route`: the library's ids are 4_000_000_000 to 4_000_000_007, out of the
+/// way of an app's own, which count up from 0 (as `@derive(http.Api)`'s do).
+pub const signin.FIRST_ROUTE: u32 = 4_000_000_000
 
 /// A setting that can't work, by its name, and why.
 @derive(Show)
@@ -121,6 +126,8 @@ pub fn signin.Site.from(move c: signin.Config) -> signin.Site fails { signin.Bad
     }
     if !signin.is_path(c.prefix) || c.prefix == "/" || c.prefix.ends_with("/") { fail signin.BadConfig { setting: "prefix", why: "it should be a path that doesn't end with /" } }
     if !signin.is_path(c.home) { fail signin.BadConfig { setting: "home", why: "it should be a same-site path" } }
+    // `http.NO_ROUTE` (`u32.MAX`) is no route's id.
+    if c.first_route > std.u32.MAX - signin.ROUTE_COUNT { fail signin.BadConfig { setting: "first_route", why: "it leaves no room for the library's ${signin.ROUTE_COUNT} routes" } }
     if !signin.is_cookie_name(c.cookie) { fail signin.BadConfig { setting: "cookie", why: "it should be letters, digits, - and _" } }
     if c.limits.client.most == 0 || c.limits.address.most == 0 || c.limits.address_day.most == 0 || c.limits.tries == 0 {
         fail signin.BadConfig { setting: "limits", why: "a limit of 0 lets nobody sign in" }

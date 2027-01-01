@@ -363,6 +363,63 @@ test "flow: the directory is asked on every lookup" {
     }
 }
 
+test "flow: the directory hears of each sign-in, once" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), sql.sqlite.Memory, signin.Directory.List(example.people()), example.Recorded, signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.record_logins()?
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        // Asking, a wrong code, a link's page and a used link aren't sign-ins.
+        let _ = b.ask("ann@example.com")
+        let .Some(m) = example.mail() else { assert false; return }
+        let wrong = if example.code_in(m) == "000001" { "000002" } else { "000001" }
+        assert example.location(b.post("/signin/code", "code=$wrong")) == "/signin/code?e=wrong"
+        assert b.get(example.link_in(m)).status == 200
+        assert example.logins()?.is_empty()
+        // A code is.
+        assert example.location(b.post("/signin/code", "code=${example.code_in(m)}")) == "/"
+        assert example.logins()? == ["ann@example.com"]
+        // Nor is using the session, or renewing it.
+        assert b.home().starts_with("Hello ann@example.com")
+        example.minutes(25 * 60)
+        assert b.home().starts_with("Hello ann@example.com")
+        assert example.logins()? == ["ann@example.com"]
+        // A link is, once.
+        let _ = b.ask("bob@example.com")
+        let .Some(n) = example.mail() else { assert false; return }
+        assert example.location(example.link_from("203.0.113.2", example.link_in(n))?) == "/"
+        assert example.location(example.link_from("203.0.113.3", example.link_in(n))?) == "/signin?e=link"
+        // An address that's nobody's never is.
+        let _ = b.ask("eve@example.com")
+        assert example.mail() is .None
+        assert example.logins()? == ["ann@example.com", "bob@example.com"]
+        // And the dev route is.
+        let dev = http.call(.Get, "/signin/dev?as=ann%40example.com&key=${example.encoded(example.DEV_KEY)}")
+        assert dev.status == 303
+        assert example.logins()? == ["ann@example.com", "bob@example.com", "ann@example.com"]
+    }
+}
+
+test "flow: when the directory can't hear of a sign-in, nobody is signed in" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    // No `logins` table, so `signed_in` fails.
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), sql.sqlite.Memory, signin.Directory.List(example.people()), example.Recorded, signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        let b = example.browser("203.0.113.1")?
+        let _ = b.ask("ann@example.com")
+        let .Some(m) = example.mail() else { assert false; return }
+        let typed = b.post("/signin/code", "code=${example.code_in(m)}")
+        assert typed.status == 503 && example.set_cookie(typed, "__Host-session") is .None
+        assert example.body_of(typed).contains("Try again in a minute.")
+        assert !b.home().starts_with("Hello")
+        let linked = example.browser("203.0.113.2")?
+        let _ = linked.ask("bob@example.com")
+        let .Some(n) = example.mail() else { assert false; return }
+        let r = linked.use_link(example.link_in(n))
+        assert r.status == 503 && example.set_cookie(r, "__Host-session") is .None && !linked.home().starts_with("Hello")
+    }
+}
+
 test "flow: the dev route, only with its key" {
     let closed = signin.Site.from(signin.Config { dev_key: std.Redacted.new(""), ..example.config(.ThisBrowser) })?
     let open = signin.Site.from(example.config(.ThisBrowser))?

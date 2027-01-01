@@ -2,10 +2,9 @@
 /// `flow_tests.blood` and `readme_tests.blood` run it.
 namespace example
 
-/// The example's own routes. Ids from `example.SIGNIN` on are the library's.
+/// The example's own routes. The library's take ids from `signin.FIRST_ROUTE` on.
 pub const example.HOME: u32 = 0
 pub const example.NOTE: u32 = 1
-pub const example.SIGNIN: u32 = 100
 
 /// Its people, as an app's directory would find them: the address, and a name.
 pub fn example.people() -> Vec<(str, str)> { [("ann@example.com", "Ann"), ("bob@example.com", "")] }
@@ -36,6 +35,25 @@ pub layer example.Server(s: signin.Site): http.App needs { signin.Directory, sig
     }
 }
 
+/// A directory that keeps who signed in, in a `logins` table, and asks another directory the
+/// rest. Without the table, `signed_in` fails, as an app's database can.
+pub layer example.Recorded: signin.Directory needs { signin.Directory, sql.Db } {
+    fn signed_in(id: str) fails { signin.Unavailable } {
+        let _ = sql"INSERT INTO logins (account) VALUES ($id)".exec() catch { e => fail signin.Unavailable { why: "${e}" } }
+    }
+    ..
+}
+
+/// Makes `example.Recorded`'s table.
+pub fn example.record_logins() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TABLE logins (n INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL)", [])?
+}
+
+/// Who signed in, in order, by `example.Recorded`.
+pub fn example.logins() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT account FROM logins ORDER BY n")?
+}
+
 priv fn example.last_hop(xff: str) -> str {
     let hops = xff.split(",")
     hops[hops.len() - 1].trim()
@@ -50,7 +68,6 @@ pub fn example.config(scope: signin.CodeScope) -> signin.Config {
         public_url: example.URL,
         key: std.Redacted.new(example.KEY.clone()),
         app_name: "Example",
-        first_route: example.SIGNIN,
         code_scope: scope,
         dev_key: std.Redacted.new(example.DEV_KEY.clone()),
     }

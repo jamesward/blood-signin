@@ -24,7 +24,7 @@ TESTCONTAINERS_REQUIRED=1 blood test   # needs Docker: postgres_tests.blood runs
 - `store.blood`: `signin.Store` and `Store.Memory`; `sql_store.blood`: `Store.Sql` and `signin.migrate` (its own `signin_migrations`).
 - `pages.blood`: `signin.Look`, `Look.Plain` and the library's templates; `letters.blood`: `signin.Letters` and `Letters.Plain`.
 - `flow.blood`: `signin.routes`, `signin.handle`, `signin.session`, `signin.end_sessions`, `signin.tidy`.
-- `example_tests.blood`: `example.Server` (an `http.App` that plugs the library in, the README's), `example.Exchanged`, `example.Worker`, and a browser to drive them; `flow_tests.blood` runs each rule through them.
+- `example_tests.blood`: `example.Server` (an `http.App` that plugs the library in, the README's), `example.Exchanged`, `example.Worker`, `example.Recorded` (a directory that records `signed_in` in SQLite), and a browser to drive them; `flow_tests.blood` runs each rule through them.
 - `store_tests.blood`: `signin.store_rules`, run on `Store.Memory` and SQLite there and on Postgres in `postgres_tests.blood`, which returns early when `testcontainers.should_run()` is `false` and fails instead with `TESTCONTAINERS_REQUIRED=1`, which CI sets.
 - `readme_tests.blood`: the README's examples.
 

@@ -326,12 +326,14 @@ priv fn signin.dev(s: signin.Site, _req: http.Request, query: [(str, str)]) -> h
     signin.enter(s, a.id, "")?
 }
 
-/// Starts a session for `account`, and goes on to `next`.
-priv fn signin.enter(s: signin.Site, account: str, next: str) -> http.Response needs { signin.Store, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { signin.Unavailable } {
+/// Starts a session for `account`, tells the directory, and goes on to `next`. When the
+/// directory fails, the session is kept but no browser gets its cookie, and `tidy` drops it.
+priv fn signin.enter(s: signin.Site, account: str, next: str) -> http.Response needs { signin.Directory, signin.Store, std.Log, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { signin.Unavailable } {
     let token = signin.new_secret()?
     let now = signin.now_ms()
     let t = s.config.lifetimes
     signin.Store.start_session(s.hash(.Session, token)?, account, now, now + t.session_ms)?
+    signin.Directory.signed_in(account)?
     std.Log.log(.Info, "signin", "Signed in", [])
     signin.go(s.next_or_home(next))
         .with_added_header("Set-Cookie", s.set_cookie("", token, (t.session_ms / 1000).to_u64()))

@@ -18,6 +18,10 @@ pub layer readme.People: signin.Directory needs { sql.Db } {
         let n = sql"SELECT count(*) FROM people WHERE id = $id AND NOT disabled".scalar<i64>() catch { e => fail signin.Unavailable { why: "${e}" } }
         n == 1
     }
+
+    fn signed_in(id: str) fails { signin.Unavailable } {
+        let _ = sql"UPDATE people SET last_login_at = CURRENT_TIMESTAMP WHERE id = $id".exec() catch { e => fail signin.Unavailable { why: "${e}" } }
+    }
 }
 
 /// The README's settings.
@@ -26,23 +30,22 @@ priv fn readme.site() -> signin.Site needs { std.sys.Env } fails { signin.BadCon
         public_url: "https://example.com",
         key: std.Redacted.new(""),
         app_name: "Example",
-        first_route: 100,
     }.with_env_keys())?
 }
 
 test "readme: the settings" {
     let env = std.sys.EnvMap.from([("SIGNIN_KEY", "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0")])?
     let site = provide { std.sys.Env.Fixed(env) } { readme.site()? }
-    assert site.secure() && site.config().code_scope == .ThisBrowser
+    assert site.secure() && site.config().code_scope == .ThisBrowser && site.config().first_route == signin.FIRST_ROUTE
     // Without a key, it doesn't start.
     let none = provide { std.sys.Env.Empty } { try readme.site() }
     assert none.err() is .Some(e) && e.setting == "key"
 }
 
 test "readme: plugging it in" {
-    let site = signin.Site.from(signin.Config { public_url: example.URL, key: std.Redacted.new("0f1e2d3c4b5a69788796a5b4c3d2e1f0"), app_name: "Example", first_route: 100 })?
+    let site = signin.Site.from(signin.Config { public_url: example.URL, key: std.Redacted.new("0f1e2d3c4b5a69788796a5b4c3d2e1f0"), app_name: "Example" })?
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null, sql.sqlite.Memory, signin.Store.Sql, readme.People, signin.Look.Plain, signin.Letters.Plain, smtp.Outbox.Memory(1_000), smtp.Mailer.Memory(10), example.Server(site) } {
-        let _ = sql.migrate([sql.Migration { version: 1, name: "people", up: "CREATE TABLE people (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, disabled BOOLEAN NOT NULL DEFAULT FALSE)" }])?
+        let _ = sql.migrate([sql.Migration { version: 1, name: "people", up: "CREATE TABLE people (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, disabled BOOLEAN NOT NULL DEFAULT FALSE, last_login_at TIMESTAMP)" }])?
         let _ = signin.migrate()?
         let _ = sql.exec("INSERT INTO people (id, email, name) VALUES ('p1', 'ann@example.com', 'Ann')", [])?
         // What the README's server does, run once.
@@ -51,8 +54,10 @@ test "readme: plugging it in" {
         assert smtp.send_waiting() == 1
         let .Some(m) = smtp.Sent.take() else { assert false; return }
         assert m.to == "ann@example.com" && m.kind == "sign-in" && m.text.starts_with("Hello Ann,")
+        assert sql.scalar<i64>("SELECT count(*) FROM people WHERE last_login_at IS NULL", [])? == 1
         let r = b.post("/signin/code", "code=${example.code_in(m)}")
         assert example.location(r) == "/" && b.home().starts_with("Hello p1")
+        assert sql.scalar<i64>("SELECT count(*) FROM people WHERE last_login_at IS NOT NULL", [])? == 1
         // Shut out: the next request is signed out.
         let _ = sql.exec("UPDATE people SET disabled = TRUE WHERE id = 'p1'", [])?
         assert !b.home().starts_with("Hello")
@@ -101,7 +106,7 @@ pub struct readme.Layout {
 }
 
 test "readme: the wording and the look" {
-    let site = signin.Site.from(signin.Config { public_url: example.URL, key: std.Redacted.new("0f1e2d3c4b5a69788796a5b4c3d2e1f0"), app_name: "Example", first_route: 100 })?
+    let site = signin.Site.from(signin.Config { public_url: example.URL, key: std.Redacted.new("0f1e2d3c4b5a69788796a5b4c3d2e1f0"), app_name: "Example" })?
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null, signin.Store.Memory, signin.Directory.List([("ann@example.com", "Ann")]), readme.Letters, readme.Look, smtp.Outbox.Memory(10), smtp.Mailer.Memory(10), example.Server(site) } {
         let b = example.browser("203.0.113.1")?
         let page = example.body_of(b.get("/signin?e=address"))
