@@ -108,7 +108,8 @@ An `http.Exchange` answers with `.Reply(r)` where `signin.handle` gives `.Some(r
 (`example.Exchanged` in `example_tests.blood`). The library's services aren't `shareable`, as
 `sql.Db` isn't, so an `http.WorkerHandler` provides them for each request over a shared pool:
 `provide { sql.pg.Pooled(pool), signin.Store.Sql, ... } { signin.handle(s, req, client) }`
-(`example.Worker`).
+(`example.Worker`). The `http.Exchange` in front adds the library's routes so that they run
+there: `signin.routes(s, mut b, http.RoutePolicy { body_plan: .Worker {} })`.
 
 ## Settings
 

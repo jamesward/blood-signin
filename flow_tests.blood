@@ -519,3 +519,14 @@ test "flow: on an http.Exchange" {
         assert home.status == 200 && (home.body_text() ?? "") == "Hello ann@example.com"
     }
 }
+
+test "flow: the routes take the app's policy, as those that run on an http.WorkerHandler need" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    let worked = http.RouterBuilder.new()
+    signin.routes(site, mut worked, http.RoutePolicy { body_plan: .Worker {} })?
+    let on_workers = worked.compile()?
+    for i in 0..signin.ROUTE_COUNT { assert on_workers.policy(signin.FIRST_ROUTE + i).get()?.body_plan is .Worker { .. } }
+    let plain = http.RouterBuilder.new()
+    signin.routes(site, mut plain)?
+    assert plain.compile()?.policy(signin.FIRST_ROUTE).get()?.body_plan is .Buffer { .. }
+}
