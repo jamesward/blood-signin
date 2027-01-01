@@ -40,6 +40,12 @@ const boxes = page => page.$$eval(".signin-boxes span", s => s.map(b => b.textCo
 const nextBox = page => page.$$eval(".signin-boxes span", s => s.findIndex(b => b.classList.contains("next")));
 const value = page => page.$eval("#signin-code", f => f.value);
 const settle = page => page.waitForTimeout(300);
+/** Does `action`, and waits for the code's POST that it sends and the page that answers it: the URL may be
+ * the same as before, after a wrong code. */
+async function sends(page, action) {
+  await Promise.all([page.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname === "/signin/code"), action]);
+  await page.waitForLoadState("load");
+}
 
 /** Pastes `text` into the focused field, as the system's clipboard would. */
 async function paste(page, text) {
@@ -82,12 +88,13 @@ async function paste(page, text) {
 
   // A whole code pasted with a space fills all six and sends itself, once.
   const wrong = first === "123456" ? "654 321" : "123 456";
-  await Promise.all([page.waitForURL(/e=wrong/), paste(page, wrong)]);
+  await sends(page, paste(page, wrong));
   await settle(page);
   check(codePosts.length === 1 && codePosts[0] === `code=${wrong.replace(" ", "")}`, `sent once: ${JSON.stringify(codePosts)}`);
   check((await page.textContent("[role=alert]"))?.includes("That code doesn't work"), "a wrong code is told");
   // More than six digits: six are taken. It's the wrong code, so the page comes back.
-  await Promise.all([page.waitForURL(/e=wrong/), paste(page, "9-8-7-6-5-4-3-2")]);
+  await sends(page, paste(page, "9-8-7-6-5-4-3-2"));
+  check(page.url().includes("e=wrong"), `more than six, then: ${page.url()}`);
   check(codePosts.length === 2 && codePosts[1] === "code=987654", `more than six: ${JSON.stringify(codePosts)}`);
 
   // Resend code: a new code, the old one stops working.
