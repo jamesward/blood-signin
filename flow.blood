@@ -35,10 +35,12 @@ priv const ROUTES: [(http.Method, str, signin.Route); 8] = [
     (.Get, "/dev", .Dev),
 ]
 
-/// Adds the library's routes to the app's router, with ids from `Config.first_route` on.
-pub fn signin.routes(s: signin.Site, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+/// Adds the library's routes to the app's router, with ids from `Config.first_route` on, each
+/// with `policy`: an `http.Exchange` whose database work runs on its workers passes
+/// `http.RoutePolicy { body_plan: .Worker {} }`, so that its `http.WorkerHandler` answers them.
+pub fn signin.routes(s: signin.Site, mut b: http.RouterBuilder, policy: http.RoutePolicy = http.RoutePolicy {}) fails { http.RouteConflict } {
     let first = s.config.first_route
-    for i in 0..ROUTES.len() { b.add(ROUTES[i].0, "${s.config.prefix}${ROUTES[i].1}", first + i.to_u32())? }
+    for i in 0..ROUTES.len() { b.add(ROUTES[i].0, "${s.config.prefix}${ROUTES[i].1}", first + i.to_u32(), policy)? }
 }
 
 /// The path of the sign-out form's `action`: a `POST` there signs out.
