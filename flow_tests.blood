@@ -551,3 +551,18 @@ test "flow: the routes take the app's policy, as those that run on an http.Worke
     signin.routes(site, mut plain)?
     assert plain.compile()?.policy(signin.FIRST_ROUTE).get()?.body_plan is .Buffer { .. }
 }
+
+test "flow: an allow-list's address in any case signs in, whatever case is typed" {
+    let site = signin.Site.from(example.config(.ThisBrowser))?
+    provide { std.sys.Random.Live, std.sys.Clock.Test, crypto.Unaudited, std.Log.Null, smtp.Outbox.Memory(20), smtp.Mailer.Memory(20), signin.Directory.List([(" Cat@Example.com ", "Cat")]), signin.Store.Memory, signin.Look.Plain, signin.Letters.Plain, example.Server(site) } {
+        example.start_clock()
+        for typed in ["cat@example.com", "Cat@Example.com", "CAT@EXAMPLE.COM"] {
+            let b = example.browser("203.0.113.1")?
+            let _ = b.ask(typed)
+            let .Some(m) = example.mail() else { assert false; return }
+            assert m.to == "cat@example.com"
+            let _ = b.post("/signin/code", "code=${example.code_in(m)}")
+            assert b.home().starts_with("Hello")
+        }
+    }
+}

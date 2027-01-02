@@ -224,7 +224,7 @@ pub layer readme.People: signin.Directory needs { sql.Db } {
 dev route signs someone in, and before the browser gets its cookie: when it fails, the sign-in
 does too, and the browser is told to try again (with a new mail, as the link or code is used).
 `signin.Directory.List` takes a list of addresses and names, for tests or an allow-list from a
-setting, and its `signed_in` does nothing. To shut someone out, the app marks them so that
+setting, in any case, and its `signed_in` does nothing. To shut someone out, the app marks them so that
 `allows` is `false`, and calls `signin.end_sessions(id)`, which also drops what was mailed.
 
 ## Storage

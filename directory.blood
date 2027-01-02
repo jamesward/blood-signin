@@ -26,15 +26,16 @@ pub service signin.Directory {
 }
 
 /// Accounts in a list, for tests and for an app whose people are a setting (an allow-list).
-/// The id of each is its address.
+/// The id of each is its address as `signin.address_of` gives it, so the list may have it in any
+/// case.
 pub layer signin.Directory.List(move accounts: Vec<(str, str)>): signin.Directory {
     fn find(address: str) -> Option<signin.Account> fails { signin.Unavailable } {
-        for (a, name) in accounts { if a == address { return .Some(signin.Account { id: a.clone(), name: name.clone() }) } }
+        for (a, name) in accounts { if signin.address_of(a) == .Some(address.clone()) { return .Some(signin.Account { id: address.clone(), name: name.clone() }) } }
         .None
     }
 
     fn allows(id: str) -> bool fails { signin.Unavailable } {
-        for (a, _) in accounts { if a == id { return true } }
+        for (a, _) in accounts { if signin.address_of(a) == .Some(id.clone()) { return true } }
         false
     }
 
